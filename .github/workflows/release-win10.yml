@@ -1,9 +1,10 @@
 name: Build Windows 10 release
 
-# Runs when a vX.Y.Z-win10 tag is pushed, or by hand from the Actions tab.
+# Runs on every push to the win10 branch, or by hand from the Actions tab.
+# The release tag (v<Cargo.toml version>) is created by the release step.
 on:
   push:
-    tags: ["v*-win10"]
+    branches: [win10]
   workflow_dispatch:
 
 permissions:
