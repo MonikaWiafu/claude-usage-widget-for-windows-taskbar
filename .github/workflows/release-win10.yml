@@ -1,0 +1,55 @@
+name: Build Windows 10 release
+
+# Runs when a vX.Y.Z-win10 tag is pushed, or by hand from the Actions tab.
+on:
+  push:
+    tags: ["v*-win10"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo test --release
+          cargo build --release
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $tag = "v$ver"
+          Copy-Item target/release/claude-usage-widget.exe ClaudeUsageWidget.exe
+          $hash = (Get-FileHash ClaudeUsageWidget.exe -Algorithm SHA256).Hash.ToLower()
+          $notes = @"
+          Windows 10 build of Claude Usage Widget, based on upstream v1.3.1.
+
+          - Works on the Windows 10 taskbar: the app buttons move aside so the widget doesn't cover them.
+          - "Left side" places the widget just after Start, Search and Task View.
+          - Updates come from this fork's releases.
+
+          The exe isn't code-signed, so SmartScreen or Defender may warn on first run.
+
+          SHA-256: ``$hash``
+          "@
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag ClaudeUsageWidget.exe --clobber
+          } else {
+            gh release create $tag ClaudeUsageWidget.exe --title "$tag" --notes $notes --target $env:GITHUB_SHA
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeUsageWidget
+          path: ClaudeUsageWidget.exe

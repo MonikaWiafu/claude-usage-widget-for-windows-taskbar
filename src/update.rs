@@ -14,7 +14,9 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptHash, BCryptOpenAlgorithmProvider, BCRYPT_SHA256_ALGORITHM,
 };
 
-const REPO: &str = "AbdoSarmini/claude-usage-widget-for-windows-taskbar";
+/// Windows 10 fork: updates come from this fork's own releases (tagged
+/// `vX.Y.Z-win10`), never from the upstream Windows 11 builds.
+const REPO: &str = "MonikaWiafu/claude-usage-widget-for-windows-taskbar";
 const ASSET: &str = "ClaudeUsageWidget.exe";
 /// Passed to the new exe so it waits for this one to exit.
 pub const UPDATED_ARG: &str = "--updated";
@@ -154,7 +156,9 @@ fn io_err(e: std::io::Error) -> InstallError {
 
 /// "v1.2.3" or "1.2.3" -> (1, 2, 3).
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let mut it = s.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok());
+    let s = s.trim().trim_start_matches('v');
+    let s = s.strip_suffix("-win10").unwrap_or(s);
+    let mut it = s.split('.').map(|p| p.parse::<u32>().ok());
     let v = (it.next()??, it.next()??, it.next().unwrap_or(Some(0))?);
     it.next().is_none().then_some(v)
 }
@@ -193,6 +197,9 @@ mod tests {
         assert_eq!(parse_version("v1.0.2"), Some((1, 0, 2)));
         assert_eq!(parse_version("1.10"), Some((1, 10, 0)));
         assert_eq!(parse_version("v1.0.2-beta"), None);
+        assert_eq!(parse_version("v1.3.1-win10"), Some((1, 3, 1)));
+        assert_eq!(parse_version("1.3.1-win10"), Some((1, 3, 1)));
+        assert!(parse_version("v1.3.2-win10") > parse_version("1.3.1-win10"));
         assert!(parse_version("v1.0.10") > parse_version("v1.0.9"));
     }
 

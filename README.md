@@ -2,6 +2,11 @@
 ](https://github.com/AbdoSarmini/claude-usage-widget-for-windows-taskbar/releases/latest/download/ClaudeUsageWidget.exe)
 # Claude Usage Widget For Windows Taskbar
 
+> **Windows 10 fork.** This build also runs on the Windows 10 taskbar: it moves the app
+> buttons aside so the widget doesn't cover them, and updates itself from this fork's
+> releases. Download `ClaudeUsageWidget.exe` from this fork's
+> [Releases](https://github.com/MonikaWiafu/claude-usage-widget-for-windows-taskbar/releases/latest).
+
 See your Claude **5-hour** and **weekly** usage right on the Windows 11 taskbar, next to the clock.
 
 <p>
@@ -26,7 +31,7 @@ One small file (~450 KB). No installer, nothing else to download.
 
 ## Requirements
 
-- Windows 11.
+- Windows 10 or 11.
 - [Claude Code](https://code.claude.com/docs/en/setup) signed in with a Claude subscription (Pro, Max, Team or Enterprise). Run `claude` once and sign in; it doesn't need to stay open.
 
 API keys and the Claude desktop app / claude.ai alone aren't supported.

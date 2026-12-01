@@ -4,6 +4,7 @@ mod api;
 mod http;
 mod render;
 mod update;
+mod win10;
 
 use http::wide;
 use std::cell::{Cell, RefCell};
@@ -565,13 +566,16 @@ fn ensure_widget() {
 
         let gap = (2.0 * scale) as i32;
         let on_left = with(|s| s.on_left);
+        // Windows 10: the "left side" spot is just past Start/Search/Task View.
+        let on_win10 = win10::is_win10();
+        let start = if on_win10 { win10::start_offset(taskbar, vertical).unwrap_or(0) } else { 0 };
         let pos = if vertical {
             // Centered across the bar, above the tray, or at the top with "left side".
-            let y = if on_left { gap } else { tr.top - tb.top - wh - gap };
+            let y = if on_left { start + gap } else { tr.top - tb.top - wh - gap };
             (((h - w) / 2).max(0), y.max(0), w, wh)
         } else {
             // The left end is free on a centered taskbar (unless the Widgets button is on).
-            let x = if on_left { gap } else { tr.left - tb.left - w - gap };
+            let x = if on_left { start + gap } else { tr.left - tb.left - w - gap };
             (x.max(0), 0, w, h)
         };
         let moved = with(|s| {
@@ -584,6 +588,11 @@ fn ensure_widget() {
         if moved || !on_top || IsWindowVisible(widget) == 0 {
             SetWindowPos(widget, HWND_TOP, pos.0, pos.1, pos.2, pos.3,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        // Windows 10's app buttons fill the bar: move them out of the widget's way.
+        if on_win10 {
+            let (lo, hi) = if vertical { (pos.1, pos.1 + pos.3) } else { (pos.0, pos.0 + pos.2) };
+            win10::make_room(taskbar, vertical, on_left, lo, hi, gap);
         }
     }
 }
@@ -1191,6 +1200,7 @@ unsafe fn on_update_msg(msg: UpdateMsg) {
 }
 
 unsafe fn quit() {
+    win10::restore();
     let (widget, ctl) = with(|s| (s.widget, s.ctl));
     if !widget.is_null() {
         DestroyWindow(widget);
