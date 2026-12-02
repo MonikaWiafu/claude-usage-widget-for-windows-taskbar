@@ -7,16 +7,31 @@
 //! enough to leave room for the widget, put it back after Explorer re-lays it
 //! out (the layout timer calls `make_room` every second), and give the space
 //! back when the widget exits.
+//!
+//! Drawing differs too. Windows 11 composites a per-pixel-alpha layered child
+//! window (`UpdateLayeredWindow`) over its taskbar fine, but Windows 10's
+//! taskbar shows it as a black or empty box. So on Windows 10 the widget is a
+//! color-keyed layered window (like other taskbar tools use there): the frame
+//! is blended onto the taskbar's color, fully transparent pixels get the key
+//! color, and the result is painted in `WM_PAINT`.
 
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowRect, IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, InvalidateRect,
+    ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, PAINTSTRUCT,
+    SRCCOPY,
 };
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowRect, IsWindow, SetLayeredWindowAttributes, SetWindowPos, LWA_COLORKEY, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER,
+};
+use crate::render::Frame;
 
 /// Smallest app-button band we'll leave behind, so a huge widget can't make
 /// the app buttons vanish completely.
@@ -37,6 +52,8 @@ struct Saved {
 thread_local! {
     static SAVED: Cell<Option<Saved>> = const { Cell::new(None) };
     static IS_WIN10: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The last frame, made opaque, waiting for `WM_PAINT`: (bitmap, width, height).
+    static FRAME: Cell<Option<(HBITMAP, i32, i32)>> = const { Cell::new(None) };
 }
 
 /// True on Windows 10 (any build before Windows 11's 22000).
@@ -192,5 +209,140 @@ pub unsafe fn restore() {
     // laid it out again and knows better.
     if IsWindow(s.band) != 0 && same(&rect_of(s.band), &s.applied) {
         place(s.band, s.original);
+    }
+}
+
+// ---------- drawing ----------
+
+/// The transparent color (magenta, B G R order). Nothing the widget draws is
+/// exactly this; a blended pixel that lands on it is nudged off.
+const KEY: [u8; 3] = [0xFF, 0x00, 0xFF];
+/// Pixels at most this opaque become fully transparent. The renderer gives
+/// its empty background alpha 1 (to keep it clickable on Windows 11), which
+/// would otherwise turn into a solid box here.
+const CLEAR_ALPHA: u8 = 2;
+
+/// Makes a freshly created widget window color-keyed.
+pub unsafe fn setup_widget(widget: HWND) -> bool {
+    let key = KEY[2] as u32 | (KEY[1] as u32) << 8 | (KEY[0] as u32) << 16;
+    SetLayeredWindowAttributes(widget, key, 0, LWA_COLORKEY) != 0
+}
+
+fn read_dword(key: *const u16, name: *const u16) -> Option<u32> {
+    let mut v: u32 = 0;
+    let mut size = 4u32;
+    let r = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut _, &mut size)
+    };
+    (r == ERROR_SUCCESS).then_some(v)
+}
+
+/// The Windows 10 taskbar's color (B G R), to blend soft edges against:
+/// the accent color when "Show accent color on Start, taskbar and action
+/// center" is on, otherwise dark or light gray.
+pub fn taskbar_color(dark: bool) -> [u8; 3] {
+    let accent_on = read_dword(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("ColorPrevalence"),
+    ) == Some(1);
+    if accent_on {
+        // 0xAABBGGRR. The taskbar shows a darker shade of it.
+        if let Some(c) = read_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor")) {
+            let d = |v: u32| ((v & 0xFF) * 3 / 4) as u8;
+            return [d(c >> 16), d(c >> 8), d(c)];
+        }
+    }
+    if dark { [0x1C, 0x1C, 0x1C] } else { [0xEE, 0xEE, 0xEE] }
+}
+
+/// Converts a premultiplied BGRA frame to opaque BGR pixels on `bg`, with
+/// (nearly) transparent pixels set to the key color.
+pub fn flatten(f: &Frame, bg: [u8; 3]) -> Vec<[u8; 4]> {
+    f.px.iter()
+        .map(|p| {
+            let a = p[3];
+            if a <= CLEAR_ALPHA {
+                return [KEY[0], KEY[1], KEY[2], 0];
+            }
+            let k = 255 - a as u32;
+            let ch = |i: usize| (p[i] as u32 + (bg[i] as u32 * k + 127) / 255).min(255) as u8;
+            let mut out = [ch(0), ch(1), ch(2), 0];
+            if out[..3] == KEY {
+                out[1] = 1;
+            }
+            out
+        })
+        .collect()
+}
+
+/// Stores the frame for `WM_PAINT` and asks for a repaint. Returns false if
+/// the bitmap couldn't be made.
+pub unsafe fn present(widget: HWND, f: &Frame, bg: [u8; 3]) -> bool {
+    let px = flatten(f, bg);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: f.w,
+            biHeight: -f.h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        },
+        ..std::mem::zeroed()
+    };
+    let mut bits = null_mut();
+    let bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut [u8; 4], px.len());
+    if let Some((old, _, _)) = FRAME.replace(Some((bmp, f.w, f.h))) {
+        DeleteObject(old);
+    }
+    InvalidateRect(widget, null(), 0);
+    true
+}
+
+/// `WM_PAINT` for the widget on Windows 10.
+pub unsafe fn paint(widget: HWND) {
+    let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+    let dc = BeginPaint(widget, &mut ps);
+    if let Some((bmp, w, h)) = FRAME.get() {
+        let mem = CreateCompatibleDC(dc);
+        let old = SelectObject(mem, bmp);
+        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteDC(mem);
+    }
+    EndPaint(widget, &ps);
+}
+
+/// Frees the stored frame (the widget window is gone).
+pub unsafe fn drop_frame() {
+    if let Some((bmp, _, _)) = FRAME.take() {
+        DeleteObject(bmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_keys_clear_pixels_and_blends_the_rest() {
+        let f = Frame { w: 4, h: 1, px: vec![[0, 0, 0, 0], [0, 0, 0, 1], [255, 255, 255, 255], [64, 64, 64, 128]] };
+        let out = flatten(&f, [100, 100, 100]);
+        assert_eq!(out[0][..3], KEY);
+        assert_eq!(out[1][..3], KEY);
+        assert_eq!(out[2][..3], [255, 255, 255]);
+        // 64 + 100 * 127 / 255 = 64 + 50
+        assert_eq!(out[3][..3], [114, 114, 114]);
+    }
+
+    #[test]
+    fn flatten_never_produces_the_key_by_accident() {
+        let f = Frame { w: 1, h: 1, px: vec![[KEY[0], KEY[1], KEY[2], 255]] };
+        assert_ne!(flatten(&f, [0, 0, 0])[0][..3], KEY);
     }
 }

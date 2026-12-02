@@ -35,6 +35,7 @@ const WM_APP_CSWAP: u32 = WM_APP + 2; // claude-swap finished; lparam: Box<Resul
 const WM_APP_UPDATE: u32 = WM_APP + 3; // update check or install finished; lparam: Box<UpdateMsg>
 const T_LAYOUT: usize = 1; // keeps the widget attached and positioned
 const T_ROLL: usize = 5; // animation frames while numbers roll
+const T_HOVER: usize = 6; // on the widget, Windows 10: ends the hover once the cursor leaves
 /// How long a changed number rolls.
 const ROLL_SECS: f32 = 0.45;
 const T_TICK: usize = 3; // refreshes tooltip countdowns
@@ -476,6 +477,10 @@ fn ensure_widget() {
             if widget.is_null() {
                 return;
             }
+            if win10::is_win10() {
+                let ok = win10::setup_widget(widget);
+                diag::log(&format!("Windows 10 color-key drawing: {}.", if ok { "on" } else { "FAILED" }));
+            }
             let tip = create_tooltip(widget);
             with(|s| {
                 s.widget = widget;
@@ -586,10 +591,15 @@ fn ensure_widget() {
             let frame = render::render(&model, h, scale, vertical.then_some(h));
             w = frame.w;
             wh = frame.h;
-            let (ok, err) = present(widget, &frame);
+            let (ok, err) = if win10::is_win10() {
+                let ok = win10::present(widget, &frame, win10::taskbar_color(model.dark));
+                (ok as BOOL, GetLastError())
+            } else {
+                present(widget, &frame)
+            };
             if ok == 0 || diag::detailed_pass() {
                 diag::log(&format!(
-                    "Drew a {}x{} frame: UpdateLayeredWindow {} (error code {err}).",
+                    "Drew a {}x{} frame: {} (error code {err}).",
                     frame.w, frame.h, if ok != 0 { "worked" } else { "FAILED" },
                 ));
             }
@@ -1903,6 +1913,13 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+/// Is the mouse cursor over the widget's rectangle?
+unsafe fn cursor_inside(widget: HWND) -> bool {
+    let mut p = POINT { x: 0, y: 0 };
+    let mut r = std::mem::zeroed::<RECT>();
+    GetCursorPos(&mut p) != 0 && GetWindowRect(widget, &mut r) != 0 && PtInRect(&r, p) != 0
+}
+
 unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -1920,8 +1937,27 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_MOUSELEAVE => {
+            // Windows 10: the see-through gaps between the text don't get the
+            // mouse, so moving over one isn't leaving. A short timer clears the
+            // hover once the cursor is really outside.
+            if win10::is_win10() && cursor_inside(hwnd) {
+                SetTimer(hwnd, T_HOVER, 100, None);
+                return 0;
+            }
             with(|s| s.hover = false);
             ensure_widget();
+            0
+        }
+        WM_TIMER if wp == T_HOVER => {
+            if !cursor_inside(hwnd) {
+                KillTimer(hwnd, T_HOVER);
+                with(|s| s.hover = false);
+                ensure_widget();
+            }
+            0
+        }
+        WM_PAINT if win10::is_win10() => {
+            win10::paint(hwnd);
             0
         }
         WM_LBUTTONUP => {
@@ -1933,6 +1969,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_DESTROY => {
+            if win10::is_win10() {
+                win10::drop_frame();
+            }
             with(|s| {
                 if s.widget == hwnd {
                     s.widget = null_mut();
