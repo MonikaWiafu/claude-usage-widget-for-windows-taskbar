@@ -3,6 +3,7 @@
 mod api;
 mod http;
 mod render;
+mod sysmon;
 mod update;
 mod win10;
 
@@ -10,7 +11,9 @@ use http::wide;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,6 +35,7 @@ use windows_sys::core::w;
 const WM_APP_RESULT: u32 = WM_APP + 1;
 const WM_APP_CSWAP: u32 = WM_APP + 2; // claude-swap finished; lparam: Box<Result<(), String>>
 const WM_APP_UPDATE: u32 = WM_APP + 3; // update check or install finished; lparam: Box<UpdateMsg>
+const WM_APP_STATS: u32 = WM_APP + 4; // a PC monitor sample; lparam: Box<StatsMsg>
 const T_LAYOUT: usize = 1; // keeps the widget attached and positioned
 const T_ROLL: usize = 5; // animation frames while numbers roll
 /// How long a changed number rolls.
@@ -62,6 +66,15 @@ const ID_RING_COLOR_ONLY: usize = 20;
 const ID_RING_SPACE: usize = 21;
 const ID_HIDE_PERCENT: usize = 22;
 const ID_FAKE_DATA: usize = 23;
+// The "Show" menu: the Claude part, then the PC monitor's parts, in this order.
+const ID_SHOW_CLAUDE: usize = 24;
+const ID_SHOW_CPU: usize = 25;
+const ID_SHOW_MEM: usize = 26;
+const ID_SHOW_NET: usize = 27;
+const ID_NET_BITS: usize = 28;
+/// The tooltip's two parts: over the Claude numbers, and over the PC monitor.
+const TIP_CLAUDE: usize = 1;
+const TIP_PC: usize = 2;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -134,6 +147,10 @@ struct RenderKey {
     hide_week: bool,
     hide_fable: bool,
     rows_per_col: u32,
+    claude: bool,
+    /// The PC monitor: CPU, memory and network shown; CPU and memory %, and
+    /// the speeds as drawn.
+    pc: (bool, bool, bool, Option<i64>, Option<i64>, Option<String>, Option<String>),
 }
 
 /// One Claude Code login, found in its config folder.
@@ -151,12 +168,15 @@ struct Account {
     fetching: bool,
     /// Rate-limit errors in a row; each one doubles the wait.
     rate_limited: u32,
+    /// The folder holds a Claude Code login (as of the last fetch).
+    has_login: bool,
 }
 
 impl Account {
     fn new(id: u32, dir: PathBuf) -> Account {
         let label = api::account_label(&dir);
-        Account { id, dir, label, usage: None, prev: None, last_ok: None, error: None, fetching: false, rate_limited: 0 }
+        let has_login = api::has_login(&dir);
+        Account { id, dir, label, usage: None, prev: None, last_ok: None, error: None, fetching: false, rate_limited: 0, has_login }
     }
 
     fn is_stale(&self) -> bool {
@@ -219,6 +239,25 @@ struct State {
     update: Option<update::Release>,
     /// What the updater is doing, shown greyed out in the menu.
     update_busy: Option<&'static str>,
+    /// Show the Claude part (mark and limits): as chosen, or with None,
+    /// whenever an account has a login.
+    show_claude: Option<bool>,
+    /// The PC monitor's parts.
+    show_cpu: bool,
+    show_mem: bool,
+    show_net: bool,
+    /// Network speed in bits (Mbps) instead of bytes (MB/s).
+    net_bits: bool,
+    /// The PC monitor's latest numbers, and the apps using the most while
+    /// the mouse is over the widget.
+    stats: sysmon::Stats,
+    apps: Vec<sysmon::App>,
+    /// Where the PC monitor starts in the widget (see `render::Frame`).
+    pc_from: Option<i32>,
+    /// The tooltip parts' rectangles as last set: Claude's, then the PC monitor's.
+    tip_rects: Option<[i32; 8]>,
+    /// Wakes the PC monitor's sampling thread.
+    sampler: Option<mpsc::Sender<()>>,
 }
 
 thread_local! {
@@ -230,6 +269,8 @@ thread_local! {
         font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
         cswap: None, cswap_running: false, update: None, update_busy: None,
+        show_claude: None, show_cpu: false, show_mem: false, show_net: false, net_bits: false,
+        stats: sysmon::Stats::default(), apps: Vec::new(), pc_from: None, tip_rects: None, sampler: None,
     });
 }
 
@@ -333,7 +374,25 @@ fn main() {
                 s.next_id += 1;
                 s.accounts.push(Account::new(id, dir));
             }
+            s.show_claude = read_setting("ShowClaude").map(|v| v != 0);
+            s.net_bits = read_setting("NetworkBits") == Some(1);
+            // The first time, the PC monitor is on only without a Claude Code
+            // login, so the widget doesn't suddenly widen for people who use it
+            // for Claude. Saved right away, so it stays put once they sign in.
+            let first = !s.accounts.iter().any(|a| a.has_login);
+            for (name, on) in [("ShowCpu", &mut s.show_cpu), ("ShowMemory", &mut s.show_mem), ("ShowNetwork", &mut s.show_net)] {
+                *on = match read_setting(name) {
+                    Some(v) => v != 0,
+                    None => {
+                        write_setting(name, first as u32);
+                        first
+                    }
+                };
+            }
         });
+        let sampler = start_sampler(ctl);
+        with(|s| s.sampler = Some(sampler));
+        update_sampler();
         ensure_widget();
         SetTimer(ctl, T_LAYOUT, 1000, None);
         SetTimer(ctl, T_TICK, 30_000, None);
@@ -352,15 +411,20 @@ fn main() {
 
 fn start_fetch(id: u32) {
     let job = with(|s| {
+        // Paused while the Claude part is switched off.
+        let paused = s.show_claude == Some(false) && !claude_shown(s);
         let a = s.accounts.iter_mut().find(|a| a.id == id)?;
         if a.fetching {
             return None;
         }
-        a.fetching = true;
-        Some((s.ctl as isize, a.dir.clone(), s.fake_data))
+        a.fetching = !paused;
+        Some((s.ctl as isize, a.dir.clone(), s.fake_data, paused))
     });
-    let Some((ctl, dir, fake)) = job else { return };
+    let Some((ctl, dir, fake, paused)) = job else { return };
     unsafe { KillTimer(ctl as HWND, T_FETCH_BASE + id as usize) };
+    if paused {
+        return;
+    }
     std::thread::spawn(move || {
         let r = if fake { Ok(api::fake_usage()) } else { api::fetch(&dir) };
         let label = api::account_label(&dir);
@@ -390,6 +454,7 @@ fn on_result(res: FetchResult) {
         a.fetching = false;
         a.label = res.label;
         let limited = matches!(res.r, Err(api::FetchError::RateLimited));
+        a.has_login = !matches!(res.r, Err(api::FetchError::NoLogin));
         match res.r {
             Ok(u) => {
                 a.prev = a.usage.filter(|_| roll).map(|old| (old, Instant::now()));
@@ -426,6 +491,129 @@ fn backoff_secs(interval: u32, rate_limited: u32) -> u32 {
     grown.min(MAX_BACKOFF).max(interval)
 }
 
+/// Whether the Claude part (mark and limits) is shown: as chosen in the menu,
+/// or else whenever an account has a Claude Code login. It also shows when
+/// nothing else does, so the widget is never empty.
+fn claude_shown(s: &State) -> bool {
+    !pc_shown(s) || s.show_claude.unwrap_or_else(|| s.accounts.iter().any(|a| a.has_login))
+}
+
+/// Whether any part of the PC monitor is shown.
+fn pc_shown(s: &State) -> bool {
+    s.show_cpu || s.show_mem || s.show_net
+}
+
+// ---------- PC monitor ----------
+
+/// What the sampling thread should do: nothing, sample the PC every second,
+/// and also find the apps using the most (only while the tooltip may be up).
+static SAMPLE: AtomicU8 = AtomicU8::new(0);
+const SAMPLE_STATS: u8 = 1;
+const SAMPLE_APPS: u8 = 2;
+
+/// What the sampling thread sends; either part can be missing.
+struct StatsMsg {
+    stats: Option<sysmon::Stats>,
+    apps: Option<Vec<sysmon::App>>,
+}
+
+/// Starts the thread that samples the PC while the PC monitor is shown,
+/// posting each sample to `ctl`. It sleeps while nothing is wanted; what it
+/// returns wakes it after `SAMPLE` changed.
+fn start_sampler(ctl: HWND) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    let ctl = ctl as isize;
+    std::thread::spawn(move || {
+        const SECOND: Duration = Duration::from_secs(1);
+        let mut mon = sysmon::Monitor::new();
+        let mut due = Instant::now();
+        loop {
+            let want = SAMPLE.load(Ordering::Relaxed);
+            if want & SAMPLE_STATS == 0 {
+                // Start afresh once something is shown again.
+                mon = sysmon::Monitor::new();
+                if rx.recv().is_err() {
+                    return;
+                }
+                while rx.try_recv().is_ok() {}
+                due = Instant::now();
+                continue;
+            }
+            // The numbers keep a steady pace; the apps also come right away
+            // when the mouse arrives.
+            let now = Instant::now();
+            let stats = (now >= due).then(|| {
+                due += SECOND;
+                if due <= now {
+                    due = now + SECOND; // fell behind (or the PC slept): no catching up
+                }
+                mon.sample()
+            });
+            let apps = if want & SAMPLE_APPS != 0 {
+                Some(mon.apps())
+            } else {
+                mon.forget_apps();
+                None
+            };
+            if stats.is_some() || apps.is_some() {
+                let msg = Box::into_raw(Box::new(StatsMsg { stats, apps }));
+                if unsafe { PostMessageW(ctl as HWND, WM_APP_STATS, 0, msg as LPARAM) } == 0 {
+                    drop(unsafe { Box::from_raw(msg) });
+                }
+            }
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(()) => while rx.try_recv().is_ok() {},
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+    tx
+}
+
+/// Tells the sampling thread what's needed now: the PC's numbers while the
+/// PC monitor is shown, and the busiest apps while the mouse is over the
+/// widget.
+fn update_sampler() {
+    let (want, tx) = with(|s| {
+        let mut want = 0;
+        if pc_shown(s) {
+            want |= SAMPLE_STATS;
+            if s.hover && (s.show_cpu || s.show_mem) {
+                want |= SAMPLE_APPS;
+            }
+        } else {
+            // Don't show old numbers when it's switched back on.
+            s.stats = sysmon::Stats::default();
+        }
+        if !s.hover {
+            s.apps.clear();
+        }
+        (want, s.sampler.clone())
+    });
+    let old = SAMPLE.swap(want, Ordering::Relaxed);
+    if want & !old != 0 {
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn on_stats(m: StatsMsg) {
+    let text = with(|s| {
+        if let Some(stats) = m.stats.filter(|_| pc_shown(s)) {
+            s.stats = stats;
+        }
+        // Apps that arrive after the mouse left are no longer wanted.
+        if let Some(apps) = m.apps.filter(|_| s.hover) {
+            s.apps = apps;
+        }
+        pc_tooltip_text(s)
+    });
+    ensure_widget();
+    set_tip_text(TIP_PC, &text);
+}
+
 // ---------- widget ----------
 
 /// Creates the widget inside the taskbar if needed, positions it just left of
@@ -457,6 +645,7 @@ fn ensure_widget() {
                 s.tip = tip;
                 s.rendered = None;
                 s.pos = (0, 0, 0, 0);
+                s.tip_rects = None;
             });
             update_tooltip();
         }
@@ -500,6 +689,20 @@ fn ensure_widget() {
             // on its own once every loaded account says so.
             let mut loaded = s.accounts.iter().filter_map(|a| a.usage).peekable();
             let hide_five = s.hide_five || (loaded.peek().is_some() && loaded.all(|u| !u.has_five_hour));
+            let claude = claude_shown(s);
+            let pc = render::Pc {
+                show_cpu: s.show_cpu,
+                show_mem: s.show_mem,
+                show_net: s.show_net,
+                cpu: s.stats.cpu,
+                mem: s.stats.mem.map(|m| m.percent()),
+                up: s.stats.net.as_ref().map(|n| n.up),
+                down: s.stats.net.as_ref().map(|n| n.down),
+                bits: s.net_bits,
+            };
+            let pct = |on: bool, v: Option<f64>| v.filter(|_| on).map(|p| p.round() as i64);
+            let speed = |v: Option<f64>| v.filter(|_| pc.show_net).map(|b| sysmon::speed_text(b, pc.bits, vertical));
+            let pc_key = (pc.show_cpu, pc.show_mem, pc.show_net, pct(pc.show_cpu, pc.cpu), pct(pc.show_mem, pc.mem), speed(pc.up), speed(pc.down));
             let key = RenderKey {
                 h,
                 vertical,
@@ -529,6 +732,8 @@ fn ensure_widget() {
                 hide_week: s.hide_week,
                 hide_fable: s.hide_fable,
                 rows_per_col: s.rows_per_col,
+                claude,
+                pc: pc_key,
             };
             let model = render::Model {
                 rows,
@@ -550,6 +755,8 @@ fn ensure_widget() {
                 hide_week: s.hide_week,
                 hide_fable: s.hide_fable,
                 rows_per_col: s.rows_per_col as usize,
+                claude,
+                pc,
             };
             let changed = s.rendered.as_ref() != Some(&key);
             (key, changed, model)
@@ -561,7 +768,10 @@ fn ensure_widget() {
             w = frame.w;
             wh = frame.h;
             present(widget, &frame);
-            with(|s| s.rendered = Some(key));
+            with(|s| {
+                s.rendered = Some(key);
+                s.pc_from = frame.pc_from;
+            });
         }
 
         let gap = (2.0 * scale) as i32;
@@ -589,6 +799,7 @@ fn ensure_widget() {
             SetWindowPos(widget, HWND_TOP, pos.0, pos.1, pos.2, pos.3,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+        update_tip_rects(pos.2, pos.3, vertical);
         // Windows 10's app buttons fill the bar: move them out of the widget's way.
         if on_win10 {
             let (lo, hi) = if vertical { (pos.1, pos.1 + pos.3) } else { (pos.0, pos.0 + pos.2) };
@@ -636,33 +847,119 @@ unsafe fn create_tooltip(widget: HWND) -> HWND {
         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
         widget, null_mut(), GetModuleHandleW(null()), null(),
     );
-    let mut text = wide("Claude usage");
-    let ti = tool_info(widget, text.as_mut_ptr());
-    SendMessageW(tip, TTM_ADDTOOLW, 0, &ti as *const _ as LPARAM);
+    for id in [TIP_CLAUDE, TIP_PC] {
+        let mut text = wide("Claude usage");
+        let ti = tool_info(widget, id, text.as_mut_ptr());
+        SendMessageW(tip, TTM_ADDTOOLW, 0, &ti as *const _ as LPARAM);
+    }
     SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 600);
     SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP as usize, 30_000);
     tip
 }
 
-fn tool_info(widget: HWND, text: *mut u16) -> TTTOOLINFOW {
+/// A part of the tooltip (`TIP_CLAUDE` or `TIP_PC`); `update_tip_rects` sets
+/// the area it covers.
+fn tool_info(widget: HWND, id: usize, text: *mut u16) -> TTTOOLINFOW {
     TTTOOLINFOW {
         cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-        uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+        uFlags: TTF_SUBCLASS,
         hwnd: widget,
-        uId: widget as usize,
+        uId: id,
         lpszText: text,
         ..unsafe { std::mem::zeroed() }
     }
 }
 
 fn update_tooltip() {
-    let (tip, widget, text) = with(|s| (s.tip, s.widget, tooltip_text(s)));
+    let (claude, pc) = with(|s| (tooltip_text(s), pc_tooltip_text(s)));
+    set_tip_text(TIP_CLAUDE, &claude);
+    set_tip_text(TIP_PC, &pc);
+}
+
+fn set_tip_text(id: usize, text: &str) {
+    let (tip, widget) = with(|s| (s.tip, s.widget));
     if tip.is_null() {
         return;
     }
-    let mut t = wide(&text);
-    let ti = tool_info(widget, t.as_mut_ptr());
+    let mut t = wide(text);
+    let ti = tool_info(widget, id, t.as_mut_ptr());
     unsafe { SendMessageW(tip, TTM_UPDATETIPTEXTW, 0, &ti as *const _ as LPARAM) };
+}
+
+/// Splits the tooltip between the Claude numbers and the PC monitor, for a
+/// widget `w` by `h`.
+fn update_tip_rects(w: i32, h: i32, vertical: bool) {
+    let job = with(|s| {
+        let (full, none) = ([0, 0, w, h], [0; 4]);
+        let (claude, pc) = match s.pc_from {
+            None => (full, none),
+            Some(p) if p <= 0 => (none, full),
+            Some(p) if vertical => ([0, 0, w, p], [0, p, w, h]),
+            Some(p) => ([0, 0, p, h], [p, 0, w, h]),
+        };
+        let mut both = [0; 8];
+        both[..4].copy_from_slice(&claude);
+        both[4..].copy_from_slice(&pc);
+        if s.tip.is_null() || s.tip_rects == Some(both) {
+            return None;
+        }
+        s.tip_rects = Some(both);
+        Some((s.tip, s.widget, claude, pc))
+    });
+    let Some((tip, widget, claude, pc)) = job else { return };
+    for (id, r) in [(TIP_CLAUDE, claude), (TIP_PC, pc)] {
+        let mut ti = tool_info(widget, id, null_mut());
+        ti.rect = RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
+        unsafe { SendMessageW(tip, TTM_NEWTOOLRECTW, 0, &ti as *const _ as LPARAM) };
+    }
+}
+
+/// The PC monitor's tooltip: its numbers in full and, while it's up, the
+/// apps using the most.
+fn pc_tooltip_text(s: &State) -> String {
+    use sysmon::{size_text, speed_text, App};
+    let st = &s.stats;
+    let mut out: Vec<String> = Vec::new();
+    // Under a line: the three apps with the most of it (none while idle).
+    let top = |out: &mut Vec<String>, key: &dyn Fn(&App) -> f64, show: &dyn Fn(&App) -> String| {
+        let mut apps: Vec<&App> = s.apps.iter().filter(|a| key(a) > 0.0).collect();
+        apps.sort_by(|a, b| key(b).total_cmp(&key(a)));
+        out.extend(apps.iter().take(3).map(|a| format!("  {}: {}", a.name, show(a))));
+    };
+    if s.show_cpu {
+        out.push(match st.cpu {
+            Some(c) => format!("CPU: {}% in use", c.round()),
+            None => "CPU: measuring…".into(),
+        });
+        let pct = |a: &App| match a.cpu.unwrap_or(0.0) {
+            c if c < 0.5 => "<1%".to_string(),
+            c => format!("{}%", c.round()),
+        };
+        top(&mut out, &|a| a.cpu.unwrap_or(0.0), &pct);
+    }
+    if s.show_mem {
+        out.push(match st.mem {
+            Some(m) => format!("Memory: {} of {} in use ({}%)", size_text(m.used), size_text(m.total), m.percent().round()),
+            None => "Memory: measuring…".into(),
+        });
+        top(&mut out, &|a| a.mem as f64, &|a| size_text(a.mem));
+    }
+    if s.show_net {
+        match &st.net {
+            Some(n) => {
+                let (down, up) = (speed_text(n.down, s.net_bits, false), speed_text(n.up, s.net_bits, false));
+                out.push(format!("Network: \u{2193} {down} down, \u{2191} {up} up"));
+                out.push(match n.connected.is_empty() {
+                    true => "  Not connected".into(),
+                    false => format!("  Connected: {}", n.connected.join(", ")),
+                });
+            }
+            None => out.push("Network: measuring…".into()),
+        }
+    }
+    out.push(String::new());
+    out.push("Click to open Task Manager".into());
+    out.join("\n")
 }
 
 fn tooltip_text(s: &State) -> String {
@@ -1225,6 +1522,20 @@ fn open_usage_page() {
     open_url(USAGE_URL);
 }
 
+fn open_task_manager() {
+    unsafe {
+        ShellExecuteW(null_mut(), w!("open"), w!("taskmgr.exe"), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Whether a point in the widget is on the PC monitor (else on the Claude part).
+fn on_pc_part(x: i32, y: i32) -> bool {
+    with(|s| {
+        let vertical = s.rendered.as_ref().is_some_and(|k| k.vertical);
+        s.pc_from.is_some_and(|p| if vertical { y >= p } else { x >= p })
+    })
+}
+
 fn open_url(url: &str) {
     unsafe {
         ShellExecuteW(null_mut(), w!("open"), wide(url).as_ptr(), null(), null(), SW_SHOWNORMAL);
@@ -1339,6 +1650,16 @@ unsafe fn show_menu() {
     // Settings first, then the everyday actions next to Exit, closest to the
     // taskbar where the menu opens.
     let tick = |id: usize| if setting_checked(id) == Some(true) { MF_STRING | MF_CHECKED } else { MF_STRING };
+    // What the widget shows: the Claude part and the PC monitor's parts.
+    let show = CreatePopupMenu();
+    AppendMenuW(show, tick(ID_SHOW_CLAUDE), ID_SHOW_CLAUDE, w!("Claude usage"));
+    AppendMenuW(show, MF_SEPARATOR, 0, null());
+    AppendMenuW(show, tick(ID_SHOW_CPU), ID_SHOW_CPU, w!("CPU"));
+    AppendMenuW(show, tick(ID_SHOW_MEM), ID_SHOW_MEM, w!("Memory (RAM)"));
+    AppendMenuW(show, tick(ID_SHOW_NET), ID_SHOW_NET, w!("Network speed"));
+    AppendMenuW(show, MF_SEPARATOR, 0, null());
+    AppendMenuW(show, tick(ID_NET_BITS), ID_NET_BITS, w!("Network speed in bits (Mbps)"));
+    AppendMenuW(menu, MF_POPUP, show as usize, w!("Show"));
     let sub = CreatePopupMenu();
     for (i, (_, label)) in INTERVALS.iter().enumerate() {
         AppendMenuW(sub, tick(ID_INTERVAL_BASE + i), ID_INTERVAL_BASE + i, wide(label).as_ptr());
@@ -1501,6 +1822,11 @@ fn setting_checked(id: usize) -> Option<bool> {
             ID_HIDE_PERCENT => s.hide_percent,
             ID_FAKE_DATA => s.fake_data,
             ID_ON_LEFT => s.on_left,
+            ID_SHOW_CLAUDE => claude_shown(s),
+            ID_SHOW_CPU => s.show_cpu,
+            ID_SHOW_MEM => s.show_mem,
+            ID_SHOW_NET => s.show_net,
+            ID_NET_BITS => s.net_bits,
             // Ticked limits are shown.
             ID_HIDE_FIVE => !s.hide_five,
             ID_HIDE_WEEK => !s.hide_week,
@@ -1619,6 +1945,49 @@ fn apply_setting(id: usize) -> bool {
             write_setting("HideLabels", on as u32);
             ensure_widget();
         }
+        id @ (ID_SHOW_CLAUDE | ID_SHOW_CPU | ID_SHOW_MEM | ID_SHOW_NET) => {
+            let change = with(|s| {
+                let shown = [claude_shown(s), s.show_cpu, s.show_mem, s.show_net];
+                let k = id - ID_SHOW_CLAUDE;
+                // Keep at least one part (the menu greys out the last one).
+                if shown[k] && shown.iter().filter(|&&on| on).count() == 1 {
+                    return None;
+                }
+                let on = !shown[k];
+                match id {
+                    ID_SHOW_CLAUDE => s.show_claude = Some(on),
+                    ID_SHOW_CPU => s.show_cpu = on,
+                    ID_SHOW_MEM => s.show_mem = on,
+                    _ => s.show_net = on,
+                }
+                Some(on)
+            });
+            if let Some(on) = change {
+                let name = match id {
+                    ID_SHOW_CLAUDE => "ShowClaude",
+                    ID_SHOW_CPU => "ShowCpu",
+                    ID_SHOW_MEM => "ShowMemory",
+                    _ => "ShowNetwork",
+                };
+                write_setting(name, on as u32);
+                if id == ID_SHOW_CLAUDE && on {
+                    // Fetching pauses while the Claude part is off.
+                    start_fetch_all();
+                }
+                update_sampler();
+                ensure_widget();
+                update_tooltip();
+            }
+        }
+        ID_NET_BITS => {
+            let on = with(|s| {
+                s.net_bits = !s.net_bits;
+                s.net_bits
+            });
+            write_setting("NetworkBits", on as u32);
+            ensure_widget();
+            update_tooltip();
+        }
         ID_FAKE_DATA if DEV => {
             let on = with(|s| {
                 s.fake_data = !s.fake_data;
@@ -1684,12 +2053,47 @@ fn apply_setting(id: usize) -> bool {
     true
 }
 
-/// Brings the ticks up to date, and greys out the ring options without rings.
-unsafe fn refresh_menu(menu: HMENU) {
+/// Whether a menu item applies now, or None to leave it as it was made.
+fn item_usable(id: usize) -> Option<bool> {
+    with(|s| {
+        let claude = claude_shown(s);
+        let shown = [claude, s.show_cpu, s.show_mem, s.show_net];
+        // The last part shown can't be switched off.
+        let last = |on: bool| on && shown.iter().filter(|&&on| on).count() == 1;
+        let within = |base: usize, n: usize| (base..base + n).contains(&id);
+        Some(match id {
+            ID_SHOW_CLAUDE => !last(claude),
+            ID_SHOW_CPU => !last(s.show_cpu),
+            ID_SHOW_MEM => !last(s.show_mem),
+            ID_SHOW_NET => !last(s.show_net),
+            ID_NET_BITS => s.show_net,
+            ID_RING_TEXT | ID_RING_COLOR_ONLY => s.rings,
+            // Space around the rings only applies with the numbers inside them.
+            ID_RING_SPACE => s.rings && s.ring_text,
+            _ if within(ID_RING_MARGIN_BASE, RING_MARGINS.len()) => s.rings && s.ring_text,
+            // The rest are about Claude alone, so they rest while it's hidden.
+            ID_CSWAP => claude && !s.cswap_running,
+            ID_SHOW_LEFT | ID_ROLL | ID_REFRESH | ID_OPEN => claude,
+            ID_HIDE_FIVE | ID_HIDE_WEEK | ID_HIDE_FABLE | ID_HIDE_ICON | ID_CLAUDE_ICON | ID_PIXEL_ICON => claude,
+            _ if within(ID_INTERVAL_BASE, INTERVALS.len()) || within(ID_ICON_SIZE_BASE, ICON_SIZES.len()) => claude,
+            _ if within(ID_PER_COL_BASE + 1, render::MAX_ROWS_PER_COLUMN) => claude && s.accounts.len() > 1,
+            _ => return None,
+        })
+    })
+}
+
+/// Brings the ticks up to date and greys out what doesn't apply now, along
+/// with any submenu left with nothing usable. Returns whether anything in
+/// `menu` can be used.
+unsafe fn refresh_menu(menu: HMENU) -> bool {
+    let by_pos = |usable: bool| MF_BYPOSITION | if usable { MF_ENABLED } else { MF_GRAYED };
+    let mut any = false;
     for i in 0..GetMenuItemCount(menu) {
         let sub = GetSubMenu(menu, i);
         if !sub.is_null() {
-            refresh_menu(sub);
+            let usable = refresh_menu(sub);
+            EnableMenuItem(menu, i as u32, by_pos(usable));
+            any |= usable;
             continue;
         }
         let id = GetMenuItemID(menu, i) as usize;
@@ -1699,16 +2103,12 @@ unsafe fn refresh_menu(menu: HMENU) {
                 set_menu_dot(menu, id, on);
             }
         }
-        if (ID_RING_MARGIN_BASE..ID_RING_MARGIN_BASE + RING_MARGINS.len()).contains(&id) {
-            let on = with(|s| s.rings && s.ring_text);
-            EnableMenuItem(menu, i as u32, MF_BYPOSITION | if on { MF_ENABLED } else { MF_GRAYED });
+        if let Some(usable) = item_usable(id) {
+            EnableMenuItem(menu, i as u32, by_pos(usable));
         }
-        if id == ID_RING_TEXT || id == ID_RING_COLOR_ONLY || id == ID_RING_SPACE {
-            // Space around the rings only applies with the numbers inside them.
-            let on = with(|s| s.rings && (id != ID_RING_SPACE || s.ring_text));
-            EnableMenuItem(menu, i as u32, MF_BYPOSITION | if on { MF_ENABLED } else { MF_GRAYED });
-        }
+        any |= GetMenuState(menu, i as u32, MF_BYPOSITION) & (MF_GRAYED | MF_DISABLED | MF_SEPARATOR) == 0;
     }
+    any
 }
 
 /// Runs inside the menu's loop. A click on a setting applies it and updates
@@ -1826,6 +2226,11 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             on_result(*r);
             0
         }
+        WM_APP_STATS => {
+            let m = Box::from_raw(lp as *mut StatsMsg);
+            on_stats(*m);
+            0
+        }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
             with(|s| s.dark = system_dark());
             ensure_widget();
@@ -1865,17 +2270,25 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     dwHoverTime: 0,
                 };
                 TrackMouseEvent(&mut tme);
+                update_sampler(); // the busiest apps, for the tooltip
                 ensure_widget();
             }
             0
         }
         WM_MOUSELEAVE => {
             with(|s| s.hover = false);
+            update_sampler();
             ensure_widget();
             0
         }
         WM_LBUTTONUP => {
-            open_usage_page();
+            // The PC monitor opens Task Manager; the Claude numbers, the usage page.
+            let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+            if on_pc_part(x, y) {
+                open_task_manager();
+            } else {
+                open_usage_page();
+            }
             0
         }
         WM_RBUTTONUP => {

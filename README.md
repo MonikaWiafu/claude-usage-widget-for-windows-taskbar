@@ -8,6 +8,7 @@
 > [Releases](https://github.com/MonikaWiafu/claude-usage-widget-for-windows-taskbar/releases/latest).
 
 See your Claude **5-hour** and **weekly** usage right on the Windows 11 taskbar, next to the clock.
+It can also show your PC's **CPU**, **memory** and **network speed**, so it's useful even if you don't use Claude.
 
 <p>
   <img src="docs/screenshot-light.png" alt="Widget on a light taskbar" width="490"><br>
@@ -16,14 +17,16 @@ See your Claude **5-hour** and **weekly** usage right on the Windows 11 taskbar,
 
 ### ⬇️ [Download ClaudeUsageWidget.exe](https://github.com/AbdoSarmini/claude-usage-widget-for-windows-taskbar/releases/latest/download/ClaudeUsageWidget.exe)
 
-One small file (~450 KB). No installer, nothing else to download.
+One small file (~500 KB). No installer, nothing else to download.
 
 ## Features
 
 - Always visible in the taskbar, not hidden in the tray.
-- Tiny: about 5 MB of memory and near-zero CPU.
+- Tiny: a few MB of memory and near-zero CPU.
 - Turns orange above 75% and red above 95%, like Claude Code.
 - Hover for reset times and details.
+- **PC monitor:** CPU, memory (RAM) and network upload/download speed, updated every second. Hover to see which apps use the most; click to open Task Manager.
+- Show the Claude numbers, the PC monitor, or both side by side.
 - Follows your light or dark Windows theme.
 - Multiple Claude Code accounts at once.
 - Customizable size, icon, labels and rings.
@@ -32,9 +35,9 @@ One small file (~450 KB). No installer, nothing else to download.
 ## Requirements
 
 - Windows 10 or 11.
-- [Claude Code](https://code.claude.com/docs/en/setup) signed in with a Claude subscription (Pro, Max, Team or Enterprise). Run `claude` once and sign in; it doesn't need to stay open.
+- For the Claude numbers: [Claude Code](https://code.claude.com/docs/en/setup) signed in with a Claude subscription (Pro, Max, Team or Enterprise). Run `claude` once and sign in; it doesn't need to stay open.
 
-API keys and the Claude desktop app / claude.ai alone aren't supported.
+API keys and the Claude desktop app / claude.ai alone aren't supported. The PC monitor needs nothing else: without a Claude Code login, the widget starts with just the PC monitor.
 
 ## Install
 
@@ -48,8 +51,17 @@ API keys and the Claude desktop app / claude.ai alone aren't supported.
 
 <img src="docs/screenshot-menu.png" alt="The widget's right-click menu" width="377">
 
-- **Hover** for details, **left-click** to open your usage page on claude.ai.
-- **Right-click** for everything else: update interval, show remaining instead of used, customize the look, add accounts, start with Windows, check for updates and exit.
+- **Hover** for details: reset times over the Claude numbers; the busiest apps and your network adapter over the PC monitor.
+- **Left-click** the Claude numbers to open your usage page on claude.ai, or the PC monitor to open Task Manager.
+- **Right-click** for everything else: what to show, update interval, show remaining instead of used, customize the look, add accounts, start with Windows, check for updates and exit.
+
+### PC monitor
+
+Right-click → **Show** and tick **CPU**, **Memory (RAM)** or **Network speed**. They sit next to the Claude numbers; untick **Claude usage** to show the PC monitor on its own (usage checks pause while it's hidden).
+
+- CPU and memory turn orange at 80% and 85%, and red at 95%, when your PC is maxed out.
+- Network speed shows upload (↑) and download (↓) across your Wi-Fi and Ethernet adapters, in KB/s and MB/s. Tick **Network speed in bits (Mbps)** for the unit internet plans use.
+- With Claude Code signed in, the PC monitor starts switched off, so the widget looks as before. Without a login, it starts on.
 
 ### Multiple accounts
 
@@ -63,10 +75,11 @@ If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME
 | `–` instead of numbers | Check your internet, or hover for the error. |
 | Widget overlaps app icons | Make it narrower under **Customize** (hide labels or icon, smaller font). |
 | Not on my second monitor | Only the main taskbar is supported. |
+| Network speed differs from a speed test | The widget shows what's moving right now, not your line's top speed. Internet plans count in Mbps: tick **Show → Network speed in bits (Mbps)**. |
 
 ## Privacy
 
-Your usage is read from Anthropic (`api.anthropic.com`, `platform.claude.com`), the same servers Claude Code uses. Update checks go to GitHub. Your login stays on your PC. No analytics or telemetry.
+Your usage is read from Anthropic (`api.anthropic.com`, `platform.claude.com`), the same servers Claude Code uses. Update checks go to GitHub. Your login stays on your PC. CPU, memory and network numbers are read from Windows on your PC and never sent anywhere. No analytics or telemetry.
 
 ## Uninstall
 

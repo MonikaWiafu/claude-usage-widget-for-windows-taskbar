@@ -38,6 +38,7 @@ jobs:
           - Works on the Windows 10 taskbar: the app buttons move aside so the widget doesn't cover them.
           - "Left side" places the widget just after Start, Search and Task View.
           - Updates come from this fork's releases.
+          - New in 1.4.0: a PC monitor with CPU, memory and network speed, next to the Claude numbers or on its own (right-click, then Show).
 
           The exe isn't code-signed, so SmartScreen or Defender may warn on first run.
 

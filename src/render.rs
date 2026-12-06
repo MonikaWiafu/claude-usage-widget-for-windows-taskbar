@@ -5,6 +5,8 @@
 //! analytically (supersampled capsules), so it stays crisp at any DPI.
 
 use crate::http::wide;
+use crate::sysmon;
+use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
 
@@ -104,12 +106,45 @@ pub struct Model {
     pub hide_fable: bool,
     /// Accounts stacked per column (1 to MAX_ROWS_PER_COLUMN); more start a new column.
     pub rows_per_col: usize,
+    /// Show the Claude part: the mark and the limits.
+    pub claude: bool,
+    /// The PC monitor, after the Claude part.
+    pub pc: Pc,
 }
+
+/// The PC monitor's part of the widget: CPU above memory, upload above download.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Pc {
+    pub show_cpu: bool,
+    pub show_mem: bool,
+    pub show_net: bool,
+    /// Percent in use, 0 to 100; None until measured.
+    pub cpu: Option<f64>,
+    pub mem: Option<f64>,
+    /// Bytes per second; None until measured.
+    pub up: Option<f64>,
+    pub down: Option<f64>,
+    /// Network speed in bits per second (Mbps) instead of bytes (MB/s).
+    pub bits: bool,
+}
+
+impl Pc {
+    pub fn shown(&self) -> bool {
+        self.show_cpu || self.show_mem || self.show_net
+    }
+}
+
+/// When CPU and memory turn orange and red (percent in use). A busy second
+/// is normal for a CPU, so it warns a little later than Claude's limits do.
+const CPU_WARN: (f64, f64) = (80.0, 95.0);
+const MEM_WARN: (f64, f64) = (85.0, 95.0);
 
 pub struct Frame {
     pub w: i32,
     pub h: i32,
     pub px: Vec<[u8; 4]>, // premultiplied B, G, R, A
+    /// Where the PC monitor starts: x, or y on a vertical taskbar. None without one.
+    pub pc_from: Option<i32>,
 }
 
 fn value_text(v: Option<f64>, show_left: bool, hide_percent: bool) -> String {
@@ -124,10 +159,14 @@ fn value_text(v: Option<f64>, show_left: bool, hide_percent: bool) -> String {
 }
 
 fn value_color(v: Option<f64>, pal: &Palette) -> Rgba {
+    // Claude Code's thresholds: warning above 75 %, critical above 95 %.
+    level_color(v, 75.0, 95.0, pal)
+}
+
+fn level_color(v: Option<f64>, warn: f64, crit: f64, pal: &Palette) -> Rgba {
     match v {
-        // Claude Code's thresholds: warning above 75 %, critical above 95 %.
-        Some(p) if p > 95.0 => pal.crit,
-        Some(p) if p > 75.0 => pal.warn,
+        Some(p) if p > crit => pal.crit,
+        Some(p) if p > warn => pal.warn,
         _ => pal.value,
     }
 }
@@ -160,11 +199,37 @@ unsafe fn font_is(f: HFONT, face: &str) -> bool {
     got.eq_ignore_ascii_case(face)
 }
 
+/// The widget's fonts by pixel size and weight, made when first asked for
+/// and deleted with this.
+#[derive(Default)]
+struct Fonts(RefCell<Vec<(i32, bool, HFONT)>>);
+
+impl Fonts {
+    unsafe fn get(&self, px: i32, semibold: bool) -> HFONT {
+        if let Some(&(_, _, f)) = self.0.borrow().iter().find(|&&(p, b, _)| p == px && b == semibold) {
+            return f;
+        }
+        let f = if semibold {
+            make_font(px, &["Segoe UI Variable Text Semibold", "Segoe UI Semibold"])
+        } else {
+            make_font(px, &["Segoe UI Variable Text", "Segoe UI"])
+        };
+        self.0.borrow_mut().push((px, semibold, f));
+        f
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for &(_, _, f) in self.0.get_mut().iter() {
+            unsafe { DeleteObject(f) };
+        }
+    }
+}
+
 struct Seg {
     text: Vec<u16>,
-    bold: bool,
-    /// The small font that fits inside a ring.
-    small: bool,
+    font: HFONT,
     x: i32,
     w: i32,
     /// Vertical band of the account row this text belongs to.
@@ -180,6 +245,8 @@ struct Seg {
 struct Ring {
     x: i32,
     y: i32,
+    /// Diameter.
+    d: i32,
     /// Filled part, 0 to 1, clockwise from the top.
     frac: f32,
     color: Rgba,
@@ -207,33 +274,28 @@ pub fn render(m: &Model, h: i32, scale: f32, vert: Option<i32>) -> Frame {
     }
 }
 
-/// `vertical`: `h` is unused and the height follows the content.
-fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
-    let pal = palette(m.dark);
-    let s = |v: f32| (v * scale).round() as i32;
-    // Vertical lines are sized as on a 32 px tall taskbar.
-    let mut h = if vertical { s(32.0) } else { h };
-    let empty = [Row { five: None, week: None, fable: None, roll: None, stale: false }];
-    let rows: &[Row] = if m.rows.is_empty() { &empty } else { &m.rows };
-    // Vertical: every account in one column, one line per limit.
-    let rows_per_col = if vertical { rows.len() } else { m.rows_per_col.clamp(1, MAX_ROWS_PER_COLUMN) };
-    let per_col = if vertical { 1 } else { rows.len().min(rows_per_col) };
-    // One account uses the full height like before; stacked accounts share
-    // it, with a small margin, and the text shrinks to fit.
-    let (band_top, row_h) = if per_col == 1 {
-        (0.0, h as f32)
-    } else {
-        let margin = s(1.0) as f32;
-        (margin, (h as f32 - 2.0 * margin) / per_col as f32)
-    };
-    let row_band = |r: usize| -> (i32, i32) {
-        let y0 = (band_top + r as f32 * row_h).round() as i32;
-        let y1 = (band_top + (r + 1) as f32 * row_h).round() as i32;
-        (y0, y1.min(h))
-    };
-    unsafe {
+/// Text and ring sizes for a column of `n` stacked rows.
+struct Metrics {
+    band_top: f32,
+    row_h: f32,
+    font_px: i32,
+    /// Ring diameter; 0 without rings.
+    ring_d: i32,
+}
+
+impl Metrics {
+    fn new(m: &Model, n: usize, h: i32, scale: f32, vertical: bool) -> Metrics {
+        let s = |v: f32| (v * scale).round() as i32;
+        // One row uses the full height; stacked rows share it, with a small
+        // margin, and the text shrinks to fit.
+        let (band_top, row_h) = if n <= 1 {
+            (0.0, h as f32)
+        } else {
+            let margin = s(1.0) as f32;
+            (margin, (h as f32 - 2.0 * margin) / n as f32)
+        };
         let mut font_px = s(m.font_size as f32);
-        if per_col > 1 {
+        if n > 1 {
             // Stacked rows: the Default size fills most of a row, and the
             // other sizes scale from there, never taller than the row or
             // larger than they'd be on a single row.
@@ -246,14 +308,92 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         // reaching the taskbar's edges (vertical lines have their own spacing).
         let fill = if inside && m.ring_space && !vertical { (row_h * 0.72).round() as i32 } else { row_h as i32 - s(2.0) };
         let ring_d = if !m.rings { 0 } else { fill.clamp(1, s(if inside { 34.0 } else { 16.0 })) };
+        Metrics { band_top, row_h, font_px, ring_d }
+    }
+
+    /// The vertical band of row `r`, in a widget `h` tall.
+    fn band(&self, r: usize, h: i32) -> (i32, i32) {
+        let y0 = (self.band_top + r as f32 * self.row_h).round() as i32;
+        let y1 = (self.band_top + (r + 1) as f32 * self.row_h).round() as i32;
+        (y0, y1.min(h))
+    }
+}
+
+/// One line of the PC monitor.
+struct PcLine {
+    label: &'static str,
+    text: String,
+    /// How full its ring is, for CPU and memory; None for network speeds.
+    frac: Option<f32>,
+    color: Rgba,
+}
+
+/// A column of the PC monitor, and the widest texts its values can have:
+/// room is kept for them, so the widget doesn't change size every second.
+struct PcColumn {
+    lines: Vec<PcLine>,
+    widest: Vec<String>,
+}
+
+/// CPU above memory, then upload above download, each pair in its own column.
+/// `short`: compact speeds, for narrow vertical taskbars.
+fn pc_columns(m: &Model, pal: &Palette, short: bool) -> Vec<PcColumn> {
+    let pc = &m.pc;
+    let usage = |label, v: Option<f64>, (warn, crit): (f64, f64)| PcLine {
+        label,
+        text: value_text(v, false, m.hide_percent),
+        frac: Some(v.map_or(0.0, |p| p.round().clamp(0.0, 100.0) as f32 / 100.0)),
+        color: level_color(v, warn, crit, pal),
+    };
+    let speed = |label, v: Option<f64>| PcLine {
+        label,
+        text: v.map_or_else(|| "–".into(), |b| sysmon::speed_text(b, pc.bits, short)),
+        frac: None,
+        color: pal.value,
+    };
+    let mut cols = Vec::new();
+    let lines: Vec<PcLine> = [(pc.show_cpu, "CPU", pc.cpu, CPU_WARN), (pc.show_mem, "RAM", pc.mem, MEM_WARN)]
+        .into_iter()
+        .filter(|l| l.0)
+        .map(|(_, label, v, levels)| usage(label, v, levels))
+        .collect();
+    if !lines.is_empty() {
+        cols.push(PcColumn { lines, widest: vec![value_text(Some(100.0), false, m.hide_percent)] });
+    }
+    if pc.show_net {
+        cols.push(PcColumn {
+            lines: vec![speed("↑", pc.up), speed("↓", pc.down)],
+            widest: sysmon::widest_speed_texts(pc.bits, short),
+        });
+    }
+    cols
+}
+
+/// `vertical`: `h` is unused and the height follows the content.
+fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
+    let pal = palette(m.dark);
+    let s = |v: f32| (v * scale).round() as i32;
+    // Vertical lines are sized as on a 32 px tall taskbar.
+    let mut h = if vertical { s(32.0) } else { h };
+    // With everything switched off, Claude rather than nothing.
+    let claude = m.claude || !m.pc.shown();
+    let empty = [Row { five: None, week: None, fable: None, roll: None, stale: false }];
+    let rows: &[Row] = if m.rows.is_empty() { &empty } else { &m.rows };
+    // Vertical: every account in one column, one line per limit.
+    let rows_per_col = if vertical { rows.len() } else { m.rows_per_col.clamp(1, MAX_ROWS_PER_COLUMN) };
+    let per_col = if vertical { 1 } else { rows.len().min(rows_per_col) };
+    // One account uses the full height like before; stacked accounts share
+    // it, with a small margin, and the text shrinks to fit.
+    let mt = Metrics::new(m, per_col, h, scale, vertical);
+    let row_h = mt.row_h;
+    unsafe {
+        let fonts = Fonts::default();
+        let font_px = mt.font_px;
+        let inside = m.rings && m.ring_text;
+        let ring_d = mt.ring_d;
         let ring_gap = if m.rings && !inside { s(5.0) } else { 0 };
-        let mut small_px = ((ring_d as f32 * 0.32).round() as i32).max(1);
-        let mut f_small = make_font(
-            small_px,
-            &["Segoe UI Variable Text Semibold", "Segoe UI Semibold"],
-        );
-        let f_label = make_font(font_px, &["Segoe UI Variable Text", "Segoe UI"]);
-        let f_value = make_font(font_px, &["Segoe UI Variable Text Semibold", "Segoe UI Semibold"]);
+        let f_label = fonts.get(font_px, false);
+        let f_value = fonts.get(font_px, true);
 
         let dc = CreateCompatibleDC(std::ptr::null_mut());
         let measure = |t: &[u16], f: HFONT| -> i32 {
@@ -275,23 +415,31 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                 _ => (0, 0),
             }
         };
-        if inside {
-            // The widest number, "100%" (or "100"), fills the ring's inner width minus
-            // the margin, growing or shrinking the text as needed.
-            let room = (ring_d as f32 - 2.0 * (ring_d as f32 * 0.1).max(1.5) - 2.0 * s(m.ring_margin as f32) as f32).max(1.0);
-            let widest = measure(&(if m.hide_percent { "100" } else { "100%" }).encode_utf16().collect::<Vec<u16>>(), f_small) as f32;
-            if widest > 0.0 && (widest - room).abs() >= 0.5 {
-                small_px = ((small_px as f32 * room / widest).floor() as i32).max(1);
-                DeleteObject(f_small);
-                f_small = make_font(small_px, &["Segoe UI Variable Text Semibold", "Segoe UI Semibold"]);
+        let enc = |t: &str| -> Vec<u16> { t.encode_utf16().collect() };
+        // The font for numbers inside rings `d` across: the widest number,
+        // "100%" (or "100"), fills the ring's inner width minus the margin,
+        // growing or shrinking the text as needed.
+        let small_font = |d: i32| -> (i32, HFONT) {
+            let mut px = ((d as f32 * 0.32).round() as i32).max(1);
+            let mut f = fonts.get(px, true);
+            if inside {
+                let room = (d as f32 - 2.0 * (d as f32 * 0.1).max(1.5) - 2.0 * s(m.ring_margin as f32) as f32).max(1.0);
+                let widest = measure(&enc(if m.hide_percent { "100" } else { "100%" }), f) as f32;
+                if widest > 0.0 && (widest - room).abs() >= 0.5 {
+                    px = ((px as f32 * room / widest).floor() as i32).max(1);
+                    f = fonts.get(px, true);
+                }
             }
-        }
+            (px, f)
+        };
+        let (small_px, f_small) = small_font(ring_d);
 
         let dim = |stale: bool, c: Rgba| if stale { Rgba(c.0, c.1, c.2, c.3 * 0.5) } else { c };
         let all_stale = rows.iter().all(|r| r.stale);
         let pad_l = s(8.0);
-        let icon = if m.hide_icon { 0 } else { s(m.icon_size as f32).min(h) };
-        let gap_icon = if m.hide_icon { 0 } else { s(7.0) };
+        // The Claude mark belongs to the Claude part.
+        let icon = if m.hide_icon || !claude { 0 } else { s(m.icon_size as f32).min(h) };
+        let gap_icon = if m.hide_icon || !claude { 0 } else { s(7.0) };
         let gap_lv = if m.hide_labels { 0 } else { s(5.0) };
         let gap_div = s(10.0);
         let div_w = s(1.0).max(1);
@@ -311,8 +459,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         let mut segs = Vec::new();
         let mut dividers = Vec::new();
         let mut rings = Vec::new();
-        let enc = |t: &str| -> Vec<u16> { t.encode_utf16().collect() };
-        let columns: Vec<&[Row]> = rows.chunks(rows_per_col).collect();
+        let columns: Vec<&[Row]> = if claude { rows.chunks(rows_per_col).collect() } else { Vec::new() };
         for (ci, col) in columns.iter().enumerate() {
             // Line the column's rows up: each field is as wide as its widest value.
             let labels = [enc("5h"), enc("W"), enc("F")];
@@ -358,7 +505,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                 }
             }
             for (ri, (row, vals)) in col.iter().zip(&values).enumerate() {
-                let (y0, y1) = row_band(ri);
+                let (y0, y1) = mt.band(ri, h);
                 // Eased progress of a rolling change (ease in-out cubic) and its speed, for the blur.
                 let (p, speed) = match row.roll {
                     Some((_, t)) if t < 0.5 => (4.0 * t * t * t, 12.0 * t * t),
@@ -377,7 +524,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                     };
                     let val = [row.five, row.week, row.fable][ids[g]];
                     if !m.hide_labels {
-                        segs.push(Seg { text: labels[ids[g]].clone(), bold: false, small: false, x: group_x[g], w: label_w[g], y0, y1, color: pal.label, blur: 0, slack: s(2.0) });
+                        segs.push(Seg { text: labels[ids[g]].clone(), font: f_label, x: group_x[g], w: label_w[g], y0, y1, color: pal.label, blur: 0, slack: s(2.0) });
                     }
                     let dy = y0 + ((y1 - y0) - div_h) / 2;
                     if !vertical {
@@ -395,6 +542,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                         rings.push(Ring {
                             x: content_x,
                             y: y0 + ((y1 - y0) - ring_d) / 2,
+                            d: ring_d,
                             frac: row.roll.map_or(to, |(from, _)| frac(from[ids[g]]) + (to - frac(from[ids[g]])) * p),
                             color: dim(row.stale, if color == pal.value { RING_BLUE } else { color }),
                         });
@@ -415,7 +563,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                         .filter(|o| *o != vals[g]);
                     let Some(old) = old else {
                         let vw = measure(&vals[g], vf);
-                        segs.push(Seg { text: vals[g].clone(), bold: true, small: inside, x: text_x(&vals[g]), w: vw, y0, y1, color, blur: 0, slack: s(2.0) });
+                        segs.push(Seg { text: vals[g].clone(), font: vf, x: text_x(&vals[g]), w: vw, y0, y1, color, blur: 0, slack: s(2.0) });
                         continue;
                     };
                     // Rolling: each changed character's old glyph leaves upward while the new
@@ -440,8 +588,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                             let cx = measure(&text[..i], vf);
                             segs.push(Seg {
                                 text: vec![text[i]],
-                                bold: true,
-                                small: inside,
+                                font: vf,
                                 x: base + cx,
                                 w: measure(&text[..=i], vf) - cx,
                                 y0: top + dy,
@@ -461,6 +608,111 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
             }
             if ci + 1 < columns.len() {
                 x += gap_div;
+            }
+        }
+
+        // The PC monitor, after the Claude part: CPU and memory in one column,
+        // upload and download in the next, each stacked like accounts are.
+        let pc_cols = if m.pc.shown() { pc_columns(m, &pal, vertical) } else { Vec::new() };
+        let mut pc_from = None;
+        // One PC line: its label at `lx`, then at `cx` a ring `d` across and the
+        // value, which ends at the field's right edge so the digits stay put as
+        // they change every second (or sits inside the ring).
+        let pc_line = |line: &PcLine, lx: i32, label_w: i32, cx: i32, d: i32, gap: i32, value_w: i32, (lf, vf): (HFONT, HFONT), (y0, y1): (i32, i32)| {
+            let label = (!m.hide_labels).then(|| Seg { text: enc(line.label), font: lf, x: lx, w: label_w, y0, y1, color: pal.label, blur: 0, slack: s(2.0) });
+            let ring = line.frac.filter(|_| d > 0).map(|frac| Ring {
+                x: cx,
+                y: y0 + ((y1 - y0) - d) / 2,
+                d,
+                frac,
+                color: if line.color == pal.value { RING_BLUE } else { line.color },
+            });
+            let t = enc(&line.text);
+            let tw = measure(&t, vf);
+            let tx = if ring.is_some() && inside {
+                let (a, c) = bearings(&t, vf);
+                cx + (d - (tw - a - c)) / 2 - a
+            } else {
+                cx + d + gap + value_w - tw
+            };
+            let color = if ring.is_some() && m.ring_color_only { pal.value } else { line.color };
+            (label, ring, Seg { text: t, font: vf, x: tx, w: tw, y0, y1, color, blur: 0, slack: s(2.0) })
+        };
+        // A column's ring size, the gap after it, and the value font.
+        let pc_ring = |col: &PcColumn, cm: &Metrics| -> (i32, i32, HFONT) {
+            let d = if m.rings && col.lines.iter().all(|l| l.frac.is_some()) { cm.ring_d } else { 0 };
+            if d > 0 && inside {
+                (d, 0, small_font(d).1)
+            } else {
+                (d, if d > 0 { s(5.0) } else { 0 }, fonts.get(cm.font_px, true))
+            }
+        };
+        if !pc_cols.is_empty() && !vertical {
+            pc_from = Some(if claude { x } else { 0 });
+            if claude {
+                x += gap_div; // past the Claude part's last divider
+            }
+            for (ci, col) in pc_cols.iter().enumerate() {
+                let n = col.lines.len();
+                let cm = Metrics::new(m, n, h, scale, false);
+                let lf = fonts.get(cm.font_px, false);
+                let (d, gap, vf) = pc_ring(col, &cm);
+                let label_w = if m.hide_labels { 0 } else { col.lines.iter().map(|l| measure(&enc(l.label), lf)).max().unwrap_or(0) };
+                let value_w = col.widest.iter().map(|t| measure(&enc(t), vf)).max().unwrap_or(0);
+                let group_x = x;
+                let cx = group_x + label_w + gap_lv;
+                x = cx + if d > 0 && inside { d } else { d + gap + value_w } + gap_div;
+                let div_x = x;
+                x += div_w;
+                if ci + 1 < pc_cols.len() {
+                    x += gap_div;
+                }
+                let div_h = if n == 1 { s(20.0) } else { (cm.row_h as i32 - s(2.0)).max(1) };
+                for (ri, line) in col.lines.iter().enumerate() {
+                    let (y0, y1) = cm.band(ri, h);
+                    let dy = y0 + ((y1 - y0) - div_h) / 2;
+                    dividers.push(Divider { x0: div_x, x1: div_x + div_w, y0: dy.max(0), y1: (dy + div_h).min(h) });
+                    let (label, ring, value) = pc_line(line, group_x, label_w, cx, d, gap, value_w, (lf, vf), (y0, y1));
+                    segs.extend(label);
+                    rings.extend(ring);
+                    segs.push(value);
+                }
+            }
+        }
+        if !pc_cols.is_empty() && vertical {
+            if claude {
+                // A rule between the Claude part and the PC monitor, as between accounts.
+                hlines.push(y + gap_div / 2);
+                pc_from = Some(y + gap_div / 2);
+                y += gap_div;
+            } else {
+                pc_from = Some(0);
+            }
+            let cm = Metrics::new(m, 1, h, scale, true);
+            let lf = fonts.get(cm.font_px, false);
+            // All the PC labels share the widest one's width so the values line up.
+            let label_w = if m.hide_labels {
+                0
+            } else {
+                pc_cols.iter().flat_map(|c| &c.lines).map(|l| measure(&enc(l.label), lf)).max().unwrap_or(0)
+            };
+            let cx = pad_l + label_w + gap_lv;
+            for (ci, col) in pc_cols.iter().enumerate() {
+                let (d, gap, vf) = pc_ring(col, &cm);
+                let value_w = col.widest.iter().map(|t| measure(&enc(t), vf)).max().unwrap_or(0);
+                x = x.max(cx + if d > 0 && inside { d } else { d + gap + value_w });
+                let lh = ((cm.font_px as f32 * 1.6).round() as i32).max(d + s(4.0));
+                for line in &col.lines {
+                    y += lh;
+                    let (label, ring, value) = pc_line(line, pad_l, label_w, cx, d, gap, value_w, (lf, vf), (y - lh, y));
+                    segs.extend(label);
+                    rings.extend(ring);
+                    segs.push(value);
+                }
+                if ci + 1 < pc_cols.len() {
+                    hlines.push(y + gap_div / 2);
+                    y += gap_div;
+                }
             }
         }
         let w = if vertical { x + pad_l } else { x + pad_r };
@@ -491,7 +743,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0x00FFFFFF);
         for seg in &segs {
-            SelectObject(dc, if seg.small { f_small } else if seg.bold { f_value } else { f_label });
+            SelectObject(dc, seg.font);
             let mut rc = RECT { left: seg.x, top: seg.y0, right: seg.x + seg.w + seg.slack, bottom: seg.y1 };
             DrawTextW(dc, seg.text.as_ptr(), seg.text.len() as i32, &mut rc,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
@@ -516,9 +768,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         SelectObject(dc, old_bmp);
         DeleteObject(bmp);
         DeleteDC(dc);
-        DeleteObject(f_label);
-        DeleteObject(f_value);
-        DeleteObject(f_small);
+        drop(fonts);
 
         // Compose (premultiplied floats).
         let mut buf = vec![[0f32; 4]; n];
@@ -557,11 +807,11 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         }
 
         // Usage rings: a faint track, then the filled arc clockwise from the top.
-        let rad = ring_d as f32 / 2.0;
-        let stroke = (ring_d as f32 * 0.1).max(1.5);
         for r in &rings {
-            for y in 0..ring_d {
-                for xx in 0..ring_d {
+            let rad = r.d as f32 / 2.0;
+            let stroke = (r.d as f32 * 0.1).max(1.5);
+            for y in 0..r.d {
+                for xx in 0..r.d {
                     let (dx, dy) = (xx as f32 + 0.5 - rad, y as f32 + 0.5 - rad);
                     let d = (dx * dx + dy * dy).sqrt();
                     let band = (stroke / 2.0 + 0.5 - (d - (rad - stroke / 2.0)).abs()).clamp(0.0, 1.0);
@@ -634,7 +884,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                 }
             })
             .collect();
-        Frame { w, h, px }
+        Frame { w, h, px, pc_from }
     }
 }
 
@@ -718,4 +968,103 @@ fn draw_mark(size: i32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Renders sample widgets to `$WIDGET_RENDER_DIR` (premultiplied BGRA after a
+/// "w h" line), to look at layouts or compare two versions pixel by pixel:
+/// `cargo test --release shots -- --ignored`.
+#[cfg(test)]
+mod shots {
+    use super::*;
+
+    fn row(five: f64, week: f64) -> Row {
+        Row { five: Some(five), week: Some(week), fable: None, roll: None, stale: false }
+    }
+
+    fn model(rows: Vec<Row>) -> Model {
+        Model {
+            rows,
+            hover: false,
+            dark: true,
+            show_left: false,
+            font_size: DEFAULT_FONT_SIZE,
+            hide_icon: false,
+            pixel_icon: false,
+            icon_size: 18,
+            rings: false,
+            ring_text: false,
+            ring_color_only: false,
+            ring_space: false,
+            ring_margin: 2,
+            hide_labels: false,
+            hide_percent: false,
+            hide_five: false,
+            hide_week: false,
+            hide_fable: false,
+            rows_per_col: 2,
+            claude: true,
+            pc: Pc::default(),
+        }
+    }
+
+    pub fn cases() -> Vec<(String, Model, i32, f32, Option<i32>)> {
+        let mut out = Vec::new();
+        let mut add = |name: &str, m: Model, h: i32, scale: f32, vert: Option<i32>| out.push((name.to_string(), m, h, scale, vert));
+        let one = || vec![row(24.0, 82.0)];
+        add("default-dark", model(one()), 48, 1.0, None);
+        add("default-light", Model { dark: false, ..model(one()) }, 48, 1.0, None);
+        add("hover", Model { hover: true, ..model(one()) }, 48, 1.0, None);
+        add("win10-40px", model(one()), 40, 1.0, None);
+        add("scale150", model(one()), 72, 1.5, None);
+        add("rings", Model { rings: true, ..model(one()) }, 48, 1.0, None);
+        add("rings-inside", Model { rings: true, ring_text: true, ..model(one()) }, 48, 1.0, None);
+        add("rings-inside-space", Model { rings: true, ring_text: true, ring_space: true, ..model(one()) }, 48, 1.0, None);
+        add("rings-coloronly", Model { rings: true, ring_color_only: true, ..model(vec![row(97.0, 80.0)]) }, 48, 1.0, None);
+        add("bare", Model { hide_labels: true, hide_percent: true, hide_icon: true, ..model(one()) }, 48, 1.0, None);
+        add("pixel-big", Model { pixel_icon: true, font_size: 18, icon_size: 26, ..model(one()) }, 48, 1.0, None);
+        add("fable", model(vec![Row { fable: Some(41.0), ..row(5.0, 100.0) }]), 48, 1.0, None);
+        add("two-accounts", model(vec![row(24.0, 82.0), row(3.0, 9.0)]), 48, 1.0, None);
+        add("three-accounts", model(vec![row(24.0, 82.0), row(3.0, 9.0), Row { stale: true, ..row(50.0, 50.0) }]), 48, 1.0, None);
+        add("three-per-col", Model { rows_per_col: 3, ..model(vec![row(24.0, 82.0), row(3.0, 9.0), row(50.0, 50.0)]) }, 48, 1.0, None);
+        add("rolling", model(vec![Row { roll: Some(([Some(19.0), Some(80.0), None], 0.5)), ..row(24.0, 82.0) }]), 48, 1.0, None);
+        add("left", Model { show_left: true, rings: true, ..model(one()) }, 48, 1.0, None);
+        add("vertical", model(one()), 0, 1.0, Some(62));
+        add("vertical-rings", Model { rings: true, ..model(vec![row(24.0, 82.0), row(3.0, 9.0)]) }, 0, 1.0, Some(62));
+        add("empty", model(vec![Row { five: None, week: None, fable: None, roll: None, stale: true }]), 48, 1.0, None);
+        // The PC monitor.
+        let pc = Pc { show_cpu: true, show_mem: true, show_net: true, cpu: Some(12.0), mem: Some(61.0), up: Some(120.0 * 1024.0), down: Some(2.4 * 1024.0 * 1024.0), bits: false };
+        let with_pc = |m: Model| Model { pc, ..m };
+        let pc_only = |m: Model| Model { claude: false, pc, ..m };
+        add("pc-only-dark", pc_only(model(one())), 48, 1.0, None);
+        add("pc-only-light", Model { dark: false, ..pc_only(model(one())) }, 48, 1.0, None);
+        add("pc-claude", with_pc(model(one())), 48, 1.0, None);
+        add("pc-claude-hover", Model { hover: true, ..with_pc(model(one())) }, 48, 1.0, None);
+        add("pc-claude-win10-40px", with_pc(model(one())), 40, 1.0, None);
+        add("pc-claude-scale150", with_pc(model(one())), 72, 1.5, None);
+        add("pc-claude-two-accounts", with_pc(model(vec![row(24.0, 82.0), row(3.0, 9.0)])), 48, 1.0, None);
+        add("pc-rings", Model { rings: true, ..with_pc(model(one())) }, 48, 1.0, None);
+        add("pc-rings-inside", Model { rings: true, ring_text: true, ..with_pc(model(one())) }, 48, 1.0, None);
+        add("pc-bare", Model { hide_labels: true, hide_percent: true, ..pc_only(model(one())) }, 48, 1.0, None);
+        add("pc-busy", Model { claude: false, pc: Pc { cpu: Some(88.0), mem: Some(97.0), up: Some(80e6), down: Some(999.0 * 1024.0), ..pc }, ..model(one()) }, 48, 1.0, None);
+        add("pc-bits", Model { claude: false, pc: Pc { bits: true, ..pc }, ..model(one()) }, 48, 1.0, None);
+        add("pc-measuring", Model { claude: false, pc: Pc { cpu: None, mem: Some(40.0), up: None, down: None, ..pc }, ..model(one()) }, 48, 1.0, None);
+        add("pc-cpu-only", Model { claude: false, pc: Pc { show_mem: false, show_net: false, ..pc }, ..model(one()) }, 48, 1.0, None);
+        add("pc-net-only", Model { pc: Pc { show_cpu: false, show_mem: false, ..pc }, ..model(one()) }, 48, 1.0, None);
+        add("pc-vertical", with_pc(model(one())), 0, 1.0, Some(62));
+        add("pc-vertical-only", Model { rings: true, ..pc_only(model(one())) }, 0, 1.0, Some(62));
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn shots() {
+        let dir = std::env::var("WIDGET_RENDER_DIR").expect("set WIDGET_RENDER_DIR");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, m, h, scale, vert) in cases() {
+            let f = render(&m, h, scale, vert);
+            let mut bytes = format!("{} {}\n", f.w, f.h).into_bytes();
+            bytes.extend(f.px.iter().flatten());
+            std::fs::write(format!("{dir}\\{name}.bgra"), bytes).unwrap();
+        }
+    }
 }
