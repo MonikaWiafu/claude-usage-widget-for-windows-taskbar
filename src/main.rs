@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod api;
+mod diag;
 mod http;
 mod render;
 mod sysmon;
@@ -296,10 +297,19 @@ fn main() {
             CloseHandle(m);
             tries += 1;
             if !after_update || tries > 50 {
+                diag::log("Another copy of the widget is already running, so this one exits.");
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        diag::start();
+        diag::log(&format!(
+            "Started v{} from {:?}. Windows build {:?} (Windows 10 mode: {}).",
+            env!("CARGO_PKG_VERSION"),
+            std::env::current_exe().unwrap_or_default(),
+            win10::build_number(),
+            win10::is_win10(),
+        ));
         if let Ok(exe) = std::env::current_exe() {
             std::thread::spawn(move || update::clean_up_old(&exe));
         }
@@ -390,6 +400,20 @@ fn main() {
                 };
             }
         });
+        diag::log(&format!(
+            "Control window {:?}. Accounts: {}.",
+            ctl,
+            with(|s| s
+                .accounts
+                .iter()
+                .map(|a| format!("{} (signed in: {})", a.dir.display(), api::has_login(&a.dir)))
+                .collect::<Vec<_>>()
+                .join(", ")),
+        ));
+        diag::log(&with(|s| format!(
+            "Shows Claude usage: {} (setting {:?}). CPU: {}, memory: {}, network: {}.",
+            claude_shown(s), s.show_claude, s.show_cpu, s.show_mem, s.show_net,
+        )));
         let sampler = start_sampler(ctl);
         with(|s| s.sampler = Some(sampler));
         update_sampler();
@@ -623,6 +647,9 @@ fn ensure_widget() {
         let taskbar = FindWindowW(w!("Shell_TrayWnd"), null());
         let (mut widget, old_taskbar) = with(|s| (s.widget, s.taskbar));
         if taskbar.is_null() {
+            if diag::detailed_pass() {
+                diag::log("Can't find the taskbar (Shell_TrayWnd).");
+            }
             return;
         }
         if widget.is_null() || IsWindow(widget) == 0 || taskbar != old_taskbar {
@@ -635,6 +662,9 @@ fn ensure_widget() {
                 WS_CHILD | WS_CLIPSIBLINGS,
                 0, 0, 1, 1, taskbar, null_mut(), GetModuleHandleW(null()), null(),
             );
+            let err = GetLastError();
+            diag::reset_passes();
+            diag::log(&format!("Taskbar {taskbar:?}. Created widget window {widget:?} (error code {err})."));
             if widget.is_null() {
                 return;
             }
@@ -767,7 +797,13 @@ fn ensure_widget() {
             let frame = render::render(&model, h, scale, vertical.then_some(h));
             w = frame.w;
             wh = frame.h;
-            present(widget, &frame);
+            let (ok, err) = present(widget, &frame);
+            if ok == 0 || diag::detailed_pass() {
+                diag::log(&format!(
+                    "Drew a {}x{} frame: UpdateLayeredWindow {} (error code {err}).",
+                    frame.w, frame.h, if ok != 0 { "worked" } else { "FAILED" },
+                ));
+            }
             with(|s| {
                 s.rendered = Some(key);
                 s.pc_from = frame.pc_from;
@@ -805,10 +841,26 @@ fn ensure_widget() {
             let (lo, hi) = if vertical { (pos.1, pos.1 + pos.3) } else { (pos.0, pos.0 + pos.2) };
             win10::make_room(taskbar, vertical, on_left, lo, hi, gap);
         }
+        if diag::detailed_pass() {
+            let mut wr = std::mem::zeroed::<RECT>();
+            GetWindowRect(widget, &mut wr);
+            diag::log(&format!(
+                "Layout: taskbar ({},{})-({},{}), tray {} ({},{})-({},{}), vertical {vertical}, dpi {dpi}. \
+                 Widget at {pos:?} in the taskbar, on screen ({},{})-({},{}), visible {}, parent is taskbar {}, \
+                 top child {}.",
+                tb.left, tb.top, tb.right, tb.bottom,
+                if tray.is_null() { "missing" } else { "found" }, tr.left, tr.top, tr.right, tr.bottom,
+                wr.left, wr.top, wr.right, wr.bottom,
+                IsWindowVisible(widget) != 0,
+                GetParent(widget) == taskbar,
+                GetWindow(taskbar, GW_CHILD) == widget,
+            ));
+        }
     }
 }
 
-unsafe fn present(widget: HWND, f: &render::Frame) {
+/// Returns UpdateLayeredWindow's result and the error code right after it.
+unsafe fn present(widget: HWND, f: &render::Frame) -> (BOOL, u32) {
     let dc = CreateCompatibleDC(null_mut());
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -834,10 +886,12 @@ unsafe fn present(widget: HWND, f: &render::Frame) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    UpdateLayeredWindow(widget, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
+    let ok = UpdateLayeredWindow(widget, null_mut(), null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
+    let err = GetLastError();
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
+    (ok, err)
 }
 
 unsafe fn create_tooltip(widget: HWND) -> HWND {

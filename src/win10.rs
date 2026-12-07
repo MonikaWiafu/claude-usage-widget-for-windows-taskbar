@@ -51,7 +51,7 @@ pub fn is_win10() -> bool {
     })
 }
 
-fn build_number() -> Option<u32> {
+pub fn build_number() -> Option<u32> {
     let mut buf = [0u16; 32];
     let mut size = (buf.len() * 2) as u32;
     let r = unsafe {
