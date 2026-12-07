@@ -3,6 +3,8 @@
 mod api;
 mod http;
 mod render;
+#[cfg(test)]
+mod snapshot;
 mod update;
 mod win10;
 
