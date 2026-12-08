@@ -5,6 +5,7 @@ mod diag;
 mod http;
 mod render;
 mod signin;
+mod sys;
 mod update;
 mod win10;
 
@@ -67,6 +68,7 @@ const ID_RING_SPACE: usize = 21;
 const ID_HIDE_PERCENT: usize = 22;
 const ID_FAKE_DATA: usize = 23;
 const ID_SIGN_IN: usize = 24;
+const ID_SYS_METERS: usize = 25;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -139,6 +141,8 @@ struct RenderKey {
     hide_week: bool,
     hide_fable: bool,
     rows_per_col: u32,
+    /// Rounded CPU %, RAM %, when shown.
+    sys: Option<[Option<i64>; 2]>,
 }
 
 /// One Claude Code login, found in its config folder.
@@ -193,6 +197,11 @@ struct State {
     /// Leave out the `5h` / `W` labels.
     hide_labels: bool,
     hide_percent: bool,
+    /// Show this PC's CPU and RAM use as two more rings.
+    sys_meters: bool,
+    /// The latest CPU and RAM use in percent, and RAM (used, total) bytes.
+    sys: [Option<f64>; 2],
+    ram_bytes: Option<(u64, u64)>,
     /// Sit at the taskbar's left end instead of next to the tray.
     on_left: bool,
     /// Pixel-art mark instead of the asterisk.
@@ -234,7 +243,7 @@ thread_local! {
         taskbar_created_msg: 0, accounts: Vec::new(), next_id: 0,
         hover: false, dark: false, rendered: None, pos: (0, 0, 0, 0),
         interval: DEFAULT_INTERVAL, show_left: false,
-        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
+        font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, sys_meters: true, sys: [None, None], ram_bytes: None, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
         cswap: None, signin_running: false, cswap_running: false, update: None, update_busy: None,
     });
@@ -326,6 +335,7 @@ fn main() {
             s.hide_icon = read_setting("HideIcon") == Some(1);
             s.hide_labels = read_setting("HideLabels") == Some(1);
             s.hide_percent = read_setting("HidePercent") == Some(1);
+            s.sys_meters = read_setting("SysMeters") != Some(0);
             s.on_left = read_setting("OnLeft") == Some(1);
             s.pixel_icon = read_setting("PixelIcon") == Some(1);
             s.rings = read_setting("Rings") == Some(1);
@@ -565,6 +575,7 @@ fn ensure_widget() {
                 hide_week: s.hide_week,
                 hide_fable: s.hide_fable,
                 rows_per_col: s.rows_per_col,
+                sys: s.sys_meters.then(|| s.sys.map(|v| v.map(|p| p.round() as i64))),
             };
             let model = render::Model {
                 rows,
@@ -586,6 +597,7 @@ fn ensure_widget() {
                 hide_week: s.hide_week,
                 hide_fable: s.hide_fable,
                 rows_per_col: s.rows_per_col as usize,
+                sys: s.sys_meters.then_some(s.sys),
             };
             let changed = s.rendered.as_ref() != Some(&key);
             (key, changed, model)
@@ -789,7 +801,31 @@ fn tooltip_text(s: &State) -> String {
             out += &format!("\n{indent}Loading…");
         }
     }
+    if s.sys_meters {
+        let pct = |v: Option<f64>| v.map_or("–".to_string(), |p| format!("{}%", p.round() as i64));
+        out += &format!("\n\nThis PC\n  CPU: {}\n  RAM: {}", pct(s.sys[0]), pct(s.sys[1]));
+        if let Some((used, total)) = s.ram_bytes {
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            out += &format!(" ({:.1} of {:.1} GB)", gb(used), gb(total));
+        }
+    }
     out
+}
+
+/// Reads CPU and RAM use (called every second by the layout timer).
+fn sample_sys() {
+    if !with(|s| s.sys_meters) {
+        return;
+    }
+    let cpu = sys::cpu();
+    let ram = sys::ram();
+    with(|s| {
+        // The first CPU reading has nothing to compare against: keep the old one.
+        s.sys[0] = cpu.or(s.sys[0]);
+        s.sys[1] = ram.map(|r| r.0);
+        s.ram_bytes = ram.map(|r| (r.1, r.2));
+    });
+    update_tooltip();
 }
 
 fn countdown(secs: i64) -> String {
@@ -1513,6 +1549,7 @@ unsafe fn show_menu() {
     AppendMenuW(custom, tick(ID_ROLL), ID_ROLL, w!("Roll numbers when they change"));
     AppendMenuW(custom, tick(ID_HIDE_LABELS), ID_HIDE_LABELS, w!("Hide labels"));
     AppendMenuW(custom, tick(ID_HIDE_PERCENT), ID_HIDE_PERCENT, w!("Hide % symbol"));
+    AppendMenuW(custom, tick(ID_SYS_METERS), ID_SYS_METERS, w!("Show CPU and RAM usage"));
     let limits = CreatePopupMenu();
     AppendMenuW(limits, tick(ID_HIDE_FIVE), ID_HIDE_FIVE, w!("5-hour"));
     AppendMenuW(limits, tick(ID_HIDE_WEEK), ID_HIDE_WEEK, w!("Weekly"));
@@ -1640,6 +1677,7 @@ fn setting_checked(id: usize) -> Option<bool> {
             ID_ROLL => s.roll,
             ID_HIDE_LABELS => s.hide_labels,
             ID_HIDE_PERCENT => s.hide_percent,
+            ID_SYS_METERS => s.sys_meters,
             ID_FAKE_DATA => s.fake_data,
             ID_ON_LEFT => s.on_left,
             // Ticked limits are shown.
@@ -1769,6 +1807,16 @@ fn apply_setting(id: usize) -> bool {
             // Switch sources right away instead of at the next timer.
             start_fetch_all();
         }
+        ID_SYS_METERS => {
+            let on = with(|s| {
+                s.sys_meters = !s.sys_meters;
+                s.sys_meters
+            });
+            write_setting("SysMeters", on as u32);
+            sample_sys();
+            ensure_widget();
+            update_tooltip();
+        }
         ID_HIDE_PERCENT => {
             let on = with(|s| {
                 s.hide_percent = !s.hide_percent;
@@ -1895,7 +1943,10 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_TIMER => {
             match wp {
-                T_LAYOUT => ensure_widget(),
+                T_LAYOUT => {
+                    sample_sys();
+                    ensure_widget();
+                }
                 T_ROLL => {
                     let rolling = with(|s| {
                         for a in &mut s.accounts {

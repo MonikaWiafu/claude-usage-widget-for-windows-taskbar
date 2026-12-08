@@ -26,6 +26,7 @@ One small file (~450 KB). No installer, nothing else to download.
 - Hover for reset times and details.
 - Follows your light or dark Windows theme.
 - Multiple Claude Code accounts at once.
+- Optional CPU and RAM rings for this PC (Customize → Show CPU and RAM usage).
 - Customizable size, icon, labels and rings.
 - Updates itself with one click (only when you ask).
 

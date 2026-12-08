@@ -104,6 +104,9 @@ pub struct Model {
     pub hide_fable: bool,
     /// Accounts stacked per column (1 to MAX_ROWS_PER_COLUMN); more start a new column.
     pub rows_per_col: usize,
+    /// This PC's CPU and RAM use in percent, drawn as two rings after the
+    /// Claude numbers; None hides them.
+    pub sys: Option<[Option<f64>; 2]>,
 }
 
 pub struct Frame {
@@ -165,6 +168,8 @@ struct Seg {
     bold: bool,
     /// The small font that fits inside a ring.
     small: bool,
+    /// The font that fits inside a CPU / RAM ring.
+    sys: bool,
     x: i32,
     w: i32,
     /// Vertical band of the account row this text belongs to.
@@ -180,6 +185,8 @@ struct Seg {
 struct Ring {
     x: i32,
     y: i32,
+    /// Diameter.
+    d: i32,
     /// Filled part, 0 to 1, clockwise from the top.
     frac: f32,
     color: Rgba,
@@ -287,6 +294,21 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
             }
         }
 
+        // CPU / RAM rings: always with the number inside, as tall as the bar
+        // allows, and a font that fits "100%" in them.
+        let sys_d = if m.ring_space && !vertical { (h as f32 * 0.72).round() as i32 } else { h - s(2.0) }.clamp(1, s(34.0));
+        let sys_room = (sys_d as f32 - 2.0 * (sys_d as f32 * 0.1).max(1.5) - 2.0 * s(2.0) as f32).max(1.0);
+        let mut sys_px = ((sys_d as f32 * 0.32).round() as i32).max(1);
+        let mut f_sys = make_font(sys_px, &["Segoe UI Variable Text Semibold", "Segoe UI Semibold"]);
+        if m.sys.is_some() {
+            let widest = measure(&(if m.hide_percent { "100" } else { "100%" }).encode_utf16().collect::<Vec<u16>>(), f_sys) as f32;
+            if widest > 0.0 {
+                sys_px = ((sys_px as f32 * sys_room / widest).floor() as i32).max(1);
+                DeleteObject(f_sys);
+                f_sys = make_font(sys_px, &["Segoe UI Variable Text Semibold", "Segoe UI Semibold"]);
+            }
+        }
+
         let dim = |stale: bool, c: Rgba| if stale { Rgba(c.0, c.1, c.2, c.3 * 0.5) } else { c };
         let all_stale = rows.iter().all(|r| r.stale);
         let pad_l = s(8.0);
@@ -377,7 +399,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                     };
                     let val = [row.five, row.week, row.fable][ids[g]];
                     if !m.hide_labels {
-                        segs.push(Seg { text: labels[ids[g]].clone(), bold: false, small: false, x: group_x[g], w: label_w[g], y0, y1, color: pal.label, blur: 0, slack: s(2.0) });
+                        segs.push(Seg { text: labels[ids[g]].clone(), bold: false, small: false, sys: false, x: group_x[g], w: label_w[g], y0, y1, color: pal.label, blur: 0, slack: s(2.0) });
                     }
                     let dy = y0 + ((y1 - y0) - div_h) / 2;
                     if !vertical {
@@ -395,6 +417,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                         rings.push(Ring {
                             x: content_x,
                             y: y0 + ((y1 - y0) - ring_d) / 2,
+                            d: ring_d,
                             frac: row.roll.map_or(to, |(from, _)| frac(from[ids[g]]) + (to - frac(from[ids[g]])) * p),
                             color: dim(row.stale, if color == pal.value { RING_BLUE } else { color }),
                         });
@@ -415,7 +438,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                         .filter(|o| *o != vals[g]);
                     let Some(old) = old else {
                         let vw = measure(&vals[g], vf);
-                        segs.push(Seg { text: vals[g].clone(), bold: true, small: inside, x: text_x(&vals[g]), w: vw, y0, y1, color, blur: 0, slack: s(2.0) });
+                        segs.push(Seg { text: vals[g].clone(), bold: true, small: inside, sys: false, x: text_x(&vals[g]), w: vw, y0, y1, color, blur: 0, slack: s(2.0) });
                         continue;
                     };
                     // Rolling: each changed character's old glyph leaves upward while the new
@@ -442,6 +465,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
                                 text: vec![text[i]],
                                 bold: true,
                                 small: inside,
+                                sys: false,
                                 x: base + cx,
                                 w: measure(&text[..=i], vf) - cx,
                                 y0: top + dy,
@@ -461,6 +485,55 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
             }
             if ci + 1 < columns.len() {
                 x += gap_div;
+            }
+        }
+        if let Some(sys) = m.sys {
+            let names = [enc("CPU"), enc("RAM")];
+            let lw: Vec<i32> = names.iter().map(|l| if m.hide_labels { 0 } else { measure(l, f_label) }).collect();
+            let lw_max = lw.iter().copied().max().unwrap_or(0);
+            if vertical {
+                // A rule, then one line per meter, with the labels lined up.
+                hlines.push(y + gap_div / 2);
+                y += gap_div;
+                x = x.max(pad_l + lw_max + gap_lv + sys_d);
+            } else {
+                x += gap_div;
+            }
+            for (k, v) in sys.iter().enumerate() {
+                let (y0, y1, gx, lwk) = if vertical {
+                    let line = sys_d + s(4.0);
+                    y += line;
+                    (y - line, y, pad_l, lw_max)
+                } else {
+                    (0, h, x, lw[k])
+                };
+                if !m.hide_labels {
+                    segs.push(Seg { text: names[k].clone(), bold: false, small: false, sys: false, x: gx, w: lwk, y0, y1, color: pal.label, blur: 0, slack: s(2.0) });
+                }
+                let rx = gx + lwk + gap_lv;
+                let color = value_color(*v, &pal);
+                rings.push(Ring {
+                    x: rx,
+                    y: y0 + ((y1 - y0) - sys_d) / 2,
+                    d: sys_d,
+                    frac: v.map_or(0.0, |p| p.round().clamp(0.0, 100.0) as f32 / 100.0),
+                    color: if color == pal.value { RING_BLUE } else { color },
+                });
+                let text = enc(&value_text(*v, false, m.hide_percent));
+                let (a, c) = bearings(&text, f_sys);
+                let tw = measure(&text, f_sys);
+                let tx = rx + (sys_d - (tw - a - c)) / 2 - a;
+                let color = if m.ring_color_only { pal.value } else { color };
+                segs.push(Seg { text, bold: true, small: false, sys: true, x: tx, w: tw, y0, y1, color, blur: 0, slack: s(2.0) });
+                if !vertical {
+                    x = rx + sys_d + gap_div;
+                    let dy = (h - div_h) / 2;
+                    dividers.push(Divider { x0: x, x1: x + div_w, y0: dy.max(0), y1: (dy + div_h).min(h) });
+                    x += div_w;
+                    if k + 1 < sys.len() {
+                        x += gap_div;
+                    }
+                }
             }
         }
         let w = if vertical { x + pad_l } else { x + pad_r };
@@ -491,7 +564,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, 0x00FFFFFF);
         for seg in &segs {
-            SelectObject(dc, if seg.small { f_small } else if seg.bold { f_value } else { f_label });
+            SelectObject(dc, if seg.sys { f_sys } else if seg.small { f_small } else if seg.bold { f_value } else { f_label });
             let mut rc = RECT { left: seg.x, top: seg.y0, right: seg.x + seg.w + seg.slack, bottom: seg.y1 };
             DrawTextW(dc, seg.text.as_ptr(), seg.text.len() as i32, &mut rc,
                 DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
@@ -519,6 +592,7 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         DeleteObject(f_label);
         DeleteObject(f_value);
         DeleteObject(f_small);
+        DeleteObject(f_sys);
 
         // Compose (premultiplied floats).
         let mut buf = vec![[0f32; 4]; n];
@@ -557,11 +631,11 @@ fn layout(m: &Model, h: i32, scale: f32, vertical: bool) -> Frame {
         }
 
         // Usage rings: a faint track, then the filled arc clockwise from the top.
-        let rad = ring_d as f32 / 2.0;
-        let stroke = (ring_d as f32 * 0.1).max(1.5);
         for r in &rings {
-            for y in 0..ring_d {
-                for xx in 0..ring_d {
+            let rad = r.d as f32 / 2.0;
+            let stroke = (r.d as f32 * 0.1).max(1.5);
+            for y in 0..r.d {
+                for xx in 0..r.d {
                     let (dx, dy) = (xx as f32 + 0.5 - rad, y as f32 + 0.5 - rad);
                     let d = (dx * dx + dy * dy).sqrt();
                     let band = (stroke / 2.0 + 0.5 - (d - (rad - stroke / 2.0)).abs()).clamp(0.0, 1.0);

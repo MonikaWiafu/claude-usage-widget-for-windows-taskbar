@@ -33,7 +33,7 @@ jobs:
           Copy-Item target/release/claude-usage-widget.exe ClaudeUsageWidget.exe
           $hash = (Get-FileHash ClaudeUsageWidget.exe -Algorithm SHA256).Hash.ToLower()
           $notes = @"
-          Windows 10 build of Claude Usage Widget, based on upstream v1.3.1. Draws with a color key on Windows 10, so the widget no longer shows as a black or blank box there. Adds Accounts → Sign in to Claude…, a browser sign-in that works without Claude Code. Sits next to other apps' taskbar meters (CPU, RAM, network) instead of covering them. Writes a startup log to %LOCALAPPDATA%\ClaudeUsageWidget\debug.log for troubleshooting.
+          Windows 10 build of Claude Usage Widget, based on upstream v1.3.1. Draws with a color key on Windows 10, so the widget no longer shows as a black or blank box there. Adds Accounts → Sign in to Claude…, a browser sign-in that works without Claude Code. Sits next to other apps' taskbar meters (CPU, RAM, network) instead of covering them. Adds CPU and RAM rings (Customize → Show CPU and RAM usage). Writes a startup log to %LOCALAPPDATA%\ClaudeUsageWidget\debug.log for troubleshooting.
 
           - Works on the Windows 10 taskbar: the app buttons move aside so the widget doesn't cover them.
           - "Left side" places the widget just after Start, Search and Task View.
