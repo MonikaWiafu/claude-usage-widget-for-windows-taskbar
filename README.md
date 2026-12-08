@@ -32,7 +32,9 @@ One small file (~450 KB). No installer, nothing else to download.
 ## Requirements
 
 - Windows 10 or 11.
-- [Claude Code](https://code.claude.com/docs/en/setup) signed in with a Claude subscription (Pro, Max, Team or Enterprise). Run `claude` once and sign in; it doesn't need to stay open.
+- A Claude subscription (Pro, Max, Team or Enterprise), and either:
+  - [Claude Code](https://code.claude.com/docs/en/setup) signed in on this PC (run `claude` once and sign in; it doesn't need to stay open), or
+  - no Claude Code at all: right-click the widget → **Accounts → Sign in to Claude…** and sign in in your browser.
 
 API keys and the Claude desktop app / claude.ai alone aren't supported.
 
@@ -51,15 +53,19 @@ API keys and the Claude desktop app / claude.ai alone aren't supported.
 - **Hover** for details, **left-click** to open your usage page on claude.ai.
 - **Right-click** for everything else: update interval, show remaining instead of used, customize the look, add accounts, start with Windows, check for updates and exit.
 
+### Sign in without Claude Code
+
+Right-click → **Accounts → Sign in to Claude…** opens your browser to sign in to your Claude account. The widget keeps that login in `%LOCALAPPDATA%\ClaudeUsageWidget\account` and renews it by itself.
+
 ### Multiple accounts
 
-If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME\.claude-work`), right-click → **Accounts → Add account…** and pick that folder. Each account gets its own row.
+If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME\.claude-work`), right-click → **Accounts → Add Claude Code folder…** and pick that folder. Each account gets its own row.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| Numbers dimmed, tooltip says to sign in | Run `claude` and sign in again. |
+| Numbers dimmed, tooltip says to sign in | Right-click → **Accounts → Sign in to Claude…**, or run `claude` and sign in again. |
 | `–` instead of numbers | Check your internet, or hover for the error. |
 | Widget overlaps app icons | Make it narrower under **Customize** (hide labels or icon, smaller font). |
 | Not on my second monitor | Only the main taskbar is supported. |

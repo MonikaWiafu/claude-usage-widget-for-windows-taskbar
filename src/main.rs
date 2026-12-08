@@ -4,6 +4,7 @@ mod api;
 mod diag;
 mod http;
 mod render;
+mod signin;
 mod update;
 mod win10;
 
@@ -33,6 +34,7 @@ use windows_sys::core::w;
 const WM_APP_RESULT: u32 = WM_APP + 1;
 const WM_APP_CSWAP: u32 = WM_APP + 2; // claude-swap finished; lparam: Box<Result<(), String>>
 const WM_APP_UPDATE: u32 = WM_APP + 3; // update check or install finished; lparam: Box<UpdateMsg>
+const WM_APP_SIGNIN: u32 = WM_APP + 4; // browser sign-in finished; lparam: Box<Result<String, String>>
 const T_LAYOUT: usize = 1; // keeps the widget attached and positioned
 const T_ROLL: usize = 5; // animation frames while numbers roll
 const T_HOVER: usize = 6; // on the widget, Windows 10: ends the hover once the cursor leaves
@@ -64,6 +66,7 @@ const ID_RING_COLOR_ONLY: usize = 20;
 const ID_RING_SPACE: usize = 21;
 const ID_HIDE_PERCENT: usize = 22;
 const ID_FAKE_DATA: usize = 23;
+const ID_SIGN_IN: usize = 24;
 const ID_RING_MARGIN_BASE: usize = 600; // + index into RING_MARGINS
 /// Gap between a ring's number and the ring (pixels at 100% scaling).
 const RING_MARGINS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
@@ -215,6 +218,8 @@ struct State {
     menu_tip: HWND,
     /// claude-swap's `cswap.exe`, found once at launch.
     cswap: Option<PathBuf>,
+    /// A browser sign-in is waiting for the browser.
+    signin_running: bool,
     /// A `cswap switch` is running.
     cswap_running: bool,
     /// A newer release, once a check found one.
@@ -231,7 +236,7 @@ thread_local! {
         interval: DEFAULT_INTERVAL, show_left: false,
         font_size: DEFAULT_FONT_SIZE, icon_size: DEFAULT_ICON_SIZE, hide_icon: false, hide_labels: false, hide_percent: false, on_left: false, pixel_icon: false, rings: false, ring_text: false, ring_color_only: false, ring_space: false, ring_margin: DEFAULT_RING_MARGIN, roll: false, hide_five: false, hide_week: false, hide_fable: false, rows_per_col: DEFAULT_PER_COL,
         fake_data: false, menu_tip: null_mut(),
-        cswap: None, cswap_running: false, update: None, update_busy: None,
+        cswap: None, signin_running: false, cswap_running: false, update: None, update_busy: None,
     });
 }
 
@@ -1281,6 +1286,66 @@ fn on_cswap_done(r: Result<(), String>) {
     }
 }
 
+/// Starts the widget's own browser sign-in (see `signin`).
+fn start_sign_in() {
+    let ctl = with(|s| {
+        if s.signin_running {
+            return None;
+        }
+        s.signin_running = true;
+        Some(s.ctl as isize)
+    });
+    let Some(ctl) = ctl else { return };
+    std::thread::spawn(move || {
+        let r = Box::new(signin::sign_in());
+        unsafe { PostMessageW(ctl as HWND, WM_APP_SIGNIN, 0, Box::into_raw(r) as LPARAM) };
+    });
+}
+
+fn on_sign_in_done(r: Result<String, String>) {
+    with(|s| s.signin_running = false);
+    if let Err(e) = r {
+        diag::log(&format!("Sign-in failed: {e}"));
+        unsafe { message(&format!("Signing in to Claude failed:\n\n{e}"), MB_OK | MB_ICONWARNING) };
+        return;
+    }
+    diag::log("Signed in with the browser.");
+    let dir = signin::dir();
+    let (ctl, removed, id) = with(|s| {
+        // Accounts with no login at all (e.g. Claude Code never signed in on
+        // this PC) only show an error, so the new login takes their place.
+        let mut removed = Vec::new();
+        s.accounts.retain(|a| {
+            let keep = same_dir(&a.dir, &dir) || api::has_login(&a.dir);
+            if !keep {
+                removed.push(a.id);
+            }
+            keep
+        });
+        let id = match s.accounts.iter_mut().find(|a| same_dir(&a.dir, &dir)) {
+            Some(a) => {
+                a.label = api::account_label(&dir);
+                a.error = None;
+                a.id
+            }
+            None => {
+                let id = s.next_id;
+                s.next_id += 1;
+                s.accounts.push(Account::new(id, dir.clone()));
+                id
+            }
+        };
+        (s.ctl, removed, id)
+    });
+    for old in removed {
+        unsafe { KillTimer(ctl, T_FETCH_BASE + old as usize) };
+    }
+    save_accounts();
+    ensure_widget();
+    update_tooltip();
+    start_fetch(id);
+}
+
 fn open_usage_page() {
     open_url(USAGE_URL);
 }
@@ -1458,7 +1523,12 @@ unsafe fn show_menu() {
     AppendMenuW(custom, per_flags, per as usize, w!("Accounts per column"));
     AppendMenuW(menu, MF_POPUP, custom as usize, w!("Customize"));
     let accounts = CreatePopupMenu();
-    AppendMenuW(accounts, MF_STRING, ID_ADD_ACCOUNT, w!("Add account…"));
+    if with(|s| s.signin_running) {
+        AppendMenuW(accounts, MF_STRING | MF_GRAYED, ID_SIGN_IN, w!("Signing in… (finish in your browser)"));
+    } else {
+        AppendMenuW(accounts, MF_STRING, ID_SIGN_IN, w!("Sign in to Claude…"));
+    }
+    AppendMenuW(accounts, MF_STRING, ID_ADD_ACCOUNT, w!("Add Claude Code folder…"));
     let labels = with(|s| s.accounts.iter().map(|a| a.label.clone()).collect::<Vec<_>>());
     if !labels.is_empty() {
         AppendMenuW(accounts, MF_SEPARATOR, 0, null());
@@ -1518,6 +1588,7 @@ unsafe fn show_menu() {
     match cmd as usize {
         ID_REFRESH => start_fetch_all(),
         ID_ADD_ACCOUNT => add_account(),
+        ID_SIGN_IN => start_sign_in(),
         id if (ID_REMOVE_BASE..ID_REMOVE_BASE + labels.len()).contains(&id) => {
             remove_account(id - ID_REMOVE_BASE);
         }
@@ -1879,6 +1950,11 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_APP_CSWAP => {
             let r = Box::from_raw(lp as *mut Result<(), String>);
             on_cswap_done(*r);
+            0
+        }
+        WM_APP_SIGNIN => {
+            let r = Box::from_raw(lp as *mut Result<String, String>);
+            on_sign_in_done(*r);
             0
         }
         WM_APP_RESULT => {

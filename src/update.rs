@@ -175,7 +175,7 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// SHA-256 with Windows' built-in CNG.
-fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     unsafe {
         let mut alg = std::ptr::null_mut();
         if BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0) != 0 {

@@ -10,9 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const TOKEN_HOST: &str = "platform.claude.com";
-const TOKEN_PATH: &str = "/v1/oauth/token";
+pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+pub const TOKEN_HOST: &str = "platform.claude.com";
+pub const TOKEN_PATH: &str = "/v1/oauth/token";
 const API_HOST: &str = "api.anthropic.com";
 const USAGE_PATH: &str = "/api/oauth/usage";
 /// Refresh when the token has less than this left (same margin as Claude Code).
@@ -51,8 +51,8 @@ pub enum FetchError {
 impl FetchError {
     pub fn message(&self) -> String {
         match self {
-            FetchError::NoLogin => "No Claude Code login found. Run `claude` and sign in.".into(),
-            FetchError::LoginExpired => "Login expired. Run `claude` and sign in again.".into(),
+            FetchError::NoLogin => "Not signed in. Right-click → Sign in to Claude…, or run `claude` and sign in.".into(),
+            FetchError::LoginExpired => "Login expired. Right-click → Sign in to Claude… again, or run `claude` and sign in.".into(),
             FetchError::RateLimited => "Rate limited, retrying later.".into(),
             FetchError::Busy => "Login is being refreshed, retrying.".into(),
             FetchError::Other(s) => s.clone(),
@@ -60,7 +60,7 @@ impl FetchError {
     }
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
