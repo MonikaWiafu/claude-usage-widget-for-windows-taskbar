@@ -27,7 +27,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
+use windows_sys::Win32::Foundation::{BOOL, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetClassNameW, GetParent, GetWindowThreadProcessId, IsWindowVisible,
     FindWindowExW, GetWindowRect, IsWindow, SetLayeredWindowAttributes, SetWindowPos, LWA_COLORKEY, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOZORDER,
 };
@@ -212,6 +214,81 @@ pub unsafe fn restore() {
     }
 }
 
+// ---------- other apps in the taskbar ----------
+
+/// A window another app put inside the taskbar (CPU/RAM meters, network
+/// speed, toolbars and the like).
+pub struct Other {
+    /// Its span along the taskbar, measured from the taskbar's top-left.
+    pub lo: i32,
+    pub hi: i32,
+    pub class: String,
+}
+
+struct Search {
+    explorer: u32,
+    me: u32,
+    /// Windows 10's band holder: toolbars there (deskbands, which run inside
+    /// Explorer) count as other apps too, except the app buttons themselves.
+    rebar: HWND,
+    taskbar: RECT,
+    vertical: bool,
+    found: Vec<Other>,
+}
+
+unsafe extern "system" fn visit(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let s = &mut *(lp as *mut Search);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 || pid == s.me || IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut buf = [0u16; 128];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+    let class = String::from_utf16_lossy(&buf[..n]);
+    if pid == s.explorer && (s.rebar.is_null() || GetParent(hwnd) != s.rebar || class == "MSTaskSwWClass") {
+        return 1;
+    }
+    let r = rect_of(hwnd);
+    let tb = s.taskbar;
+    let (lo, hi, len) = if s.vertical {
+        (r.top - tb.top, r.bottom - tb.top, tb.bottom - tb.top)
+    } else {
+        (r.left - tb.left, r.right - tb.left, tb.right - tb.left)
+    };
+    // Skip empty windows and anything as big as half the taskbar (an overlay,
+    // not a meter).
+    if hi <= lo || hi - lo >= len / 2 || hi <= 0 || lo >= len {
+        return 1;
+    }
+    s.found.push(Other { lo, hi, class });
+    1
+}
+
+/// Windows from other apps (not Explorer, not us) inside the taskbar, plus
+/// toolbars added to Windows 10's taskbar.
+pub unsafe fn others(taskbar: HWND, vertical: bool) -> Vec<Other> {
+    let mut explorer = 0u32;
+    GetWindowThreadProcessId(taskbar, &mut explorer);
+    let rebar = FindWindowExW(taskbar, null_mut(), w!("ReBarWindow32"), null());
+    let mut s = Search { explorer, me: std::process::id(), rebar, taskbar: rect_of(taskbar), vertical, found: Vec::new() };
+    EnumChildWindows(taskbar, Some(visit), &mut s as *mut Search as LPARAM);
+    s.found
+}
+
+/// Where the widget may end (tray side) or start (left side), so it sits next
+/// to other apps' taskbar windows instead of on top of them. `edge` is the
+/// tray's start (tray side) or the button area's start (left side); `len` is
+/// the taskbar's length.
+pub fn clear_of(others: &[Other], at_start: bool, edge: i32, len: i32) -> i32 {
+    let mid = len / 2;
+    if at_start {
+        others.iter().filter(|o| o.hi <= mid && o.hi > edge).map(|o| o.hi).fold(edge, i32::max)
+    } else {
+        others.iter().filter(|o| o.lo >= mid && o.lo < edge).map(|o| o.lo).fold(edge, i32::min)
+    }
+}
+
 // ---------- drawing ----------
 
 /// The transparent color (magenta, B G R order). Nothing the widget draws is
@@ -328,6 +405,18 @@ pub unsafe fn drop_frame() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_of_other_apps() {
+        let o = |lo, hi| Other { lo, hi, class: String::new() };
+        // Taskbar 1000 long, tray starts at 900, a meter at 780..890.
+        let others = [o(780, 890), o(100, 160)];
+        assert_eq!(clear_of(&others, false, 900, 1000), 780);
+        // Left side after Start/Search at 200; the window at 100..160 is before it.
+        assert_eq!(clear_of(&others, true, 200, 1000), 200);
+        assert_eq!(clear_of(&[o(210, 300)], true, 200, 1000), 300);
+        assert_eq!(clear_of(&[], false, 900, 1000), 900);
+    }
 
     #[test]
     fn flatten_keys_clear_pixels_and_blends_the_rest() {

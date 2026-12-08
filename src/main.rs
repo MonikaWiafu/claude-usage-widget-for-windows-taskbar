@@ -616,13 +616,19 @@ fn ensure_widget() {
         // Windows 10: the "left side" spot is just past Start/Search/Task View.
         let on_win10 = win10::is_win10();
         let start = if on_win10 { win10::start_offset(taskbar, vertical).unwrap_or(0) } else { 0 };
+        // Sit next to other apps' taskbar windows (e.g. CPU/RAM meters), not on them.
+        let others = win10::others(taskbar, vertical);
+        let len = if vertical { tb.bottom - tb.top } else { tb.right - tb.left };
+        let tray_edge = if vertical { tr.top - tb.top } else { tr.left - tb.left };
+        let start = win10::clear_of(&others, true, start, len);
+        let tray_edge = win10::clear_of(&others, false, tray_edge, len);
         let pos = if vertical {
             // Centered across the bar, above the tray, or at the top with "left side".
-            let y = if on_left { start + gap } else { tr.top - tb.top - wh - gap };
+            let y = if on_left { start + gap } else { tray_edge - wh - gap };
             (((h - w) / 2).max(0), y.max(0), w, wh)
         } else {
             // The left end is free on a centered taskbar (unless the Widgets button is on).
-            let x = if on_left { start + gap } else { tr.left - tb.left - w - gap };
+            let x = if on_left { start + gap } else { tray_edge - w - gap };
             (x.max(0), 0, w, h)
         };
         let moved = with(|s| {
@@ -640,6 +646,10 @@ fn ensure_widget() {
         if on_win10 {
             let (lo, hi) = if vertical { (pos.1, pos.1 + pos.3) } else { (pos.0, pos.0 + pos.2) };
             win10::make_room(taskbar, vertical, on_left, lo, hi, gap);
+        }
+        if diag::detailed_pass() && !others.is_empty() {
+            let list: Vec<String> = others.iter().map(|o| format!("{} at {}..{}", o.class, o.lo, o.hi)).collect();
+            diag::log(&format!("Other apps' windows in the taskbar: {}.", list.join(", ")));
         }
         if diag::detailed_pass() {
             let mut wr = std::mem::zeroed::<RECT>();

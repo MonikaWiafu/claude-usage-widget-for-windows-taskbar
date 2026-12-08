@@ -67,6 +67,7 @@ If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME
 |---|---|
 | Numbers dimmed, tooltip says to sign in | Right-click → **Accounts → Sign in to Claude…**, or run `claude` and sign in again. |
 | `–` instead of numbers | Check your internet, or hover for the error. |
+| Widget covers another taskbar tool (e.g. CPU or RAM meters) | It moves next to it by itself within a second; if it doesn't, send `%LOCALAPPDATA%\ClaudeUsageWidget\debug.log`. |
 | Widget overlaps app icons | Make it narrower under **Customize** (hide labels or icon, smaller font). |
 | Not on my second monitor | Only the main taskbar is supported. |
 
