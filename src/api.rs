@@ -51,7 +51,7 @@ pub enum FetchError {
 impl FetchError {
     pub fn message(&self) -> String {
         match self {
-            FetchError::NoLogin => "No Claude Code login found. Run `claude` and sign in.".into(),
+            FetchError::NoLogin => "No Claude Code login found. Right-click → Set up Claude usage…".into(),
             FetchError::LoginExpired => "Login expired. Run `claude` and sign in again.".into(),
             FetchError::RateLimited => "Rate limited, retrying later.".into(),
             FetchError::Busy => "Login is being refreshed, retrying.".into(),

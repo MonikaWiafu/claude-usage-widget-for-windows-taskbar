@@ -81,7 +81,7 @@ const DEFAULT_RING_MARGIN: u32 = 2;
 const DEV: bool = cfg!(any(debug_assertions, feature = "dev"));
 /// Fake data changes this often.
 const FAKE_DATA_SECS: u32 = 15;
-const ID_SIGN_IN: usize = 7;
+const ID_SET_UP: usize = 7;
 const DEFAULT_PER_COL: u32 = 2;
 const ID_FONT_BASE: usize = 200; // + index into FONT_SIZES
 const ID_ICON_SIZE_BASE: usize = 500; // + index into ICON_SIZES
@@ -114,7 +114,7 @@ const DEFAULT_ICON_SIZE: u32 = 18;
 use render::DEFAULT_FONT_SIZE;
 
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
-const SIGN_IN_URL: &str = "https://claude.ai/login";
+const SET_UP_URL: &str = "https://code.claude.com/docs/en/setup";
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: *const u16 = w!("ClaudeUsageWidget");
 const SETTINGS_KEY: *const u16 = w!("Software\\ClaudeUsageWidget");
@@ -1443,6 +1443,21 @@ fn open_usage_page() {
     open_url(USAGE_URL);
 }
 
+/// Explains how the widget gets Claude usage (from Claude Code's saved
+/// login), then opens Claude Code's setup page.
+unsafe fn set_up_claude() {
+    let text = "To show your Claude usage, the widget reads the login that Claude Code saves on this PC.\n\n\
+        1. Install Claude Code (click OK to open the setup page).\n\
+        2. Open a terminal, run  claude  and sign in with your Claude account.\n\n\
+        You can close Claude Code afterwards. The widget finds the login by itself within a few minutes, \
+        or right away with Refresh now.";
+    if message(text, MB_OKCANCEL | MB_ICONINFORMATION) == IDOK {
+        open_url(SET_UP_URL);
+    }
+    // Pick up a login made in the meantime.
+    start_fetch_all();
+}
+
 fn open_task_manager() {
     unsafe {
         ShellExecuteW(null_mut(), w!("open"), w!("taskmgr.exe"), null(), null(), SW_SHOWNORMAL);
@@ -1638,7 +1653,7 @@ unsafe fn show_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, ID_REFRESH, w!("Refresh now"));
     AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open usage page"));
-    AppendMenuW(menu, MF_STRING, ID_SIGN_IN, w!("Sign in on claude.ai"));
+    AppendMenuW(menu, MF_STRING, ID_SET_UP, w!("Set up Claude usage…"));
     // Only when claude-swap was installed at launch.
     let (cswap, running) = with(|s| (s.cswap.clone(), s.cswap_running));
     if cswap.is_some() {
@@ -1679,7 +1694,7 @@ unsafe fn show_menu() {
     match cmd as usize {
         ID_REFRESH => start_fetch_all(),
         ID_OPEN => open_usage_page(),
-        ID_SIGN_IN => open_url(SIGN_IN_URL),
+        ID_SET_UP => set_up_claude(),
         ID_CSWAP => {
             if let Some(exe) = cswap {
                 run_cswap_switch(exe);

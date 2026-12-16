@@ -52,7 +52,7 @@ API keys and the Claude desktop app / claude.ai alone aren't supported. The PC m
 
 - **Hover** for details: reset times over the Claude numbers; the busiest apps and your network adapter over the PC monitor.
 - **Left-click** the Claude numbers to open your usage page on claude.ai, or the PC monitor to open Task Manager.
-- **Right-click** for everything else: what to show, update interval, show remaining instead of used, customize the look, start with Windows, sign in on claude.ai, check for updates and exit.
+- **Right-click** for everything else: what to show, update interval, show remaining instead of used, customize the look, start with Windows, set up Claude usage, check for updates and exit.
 
 ### PC monitor
 
@@ -64,7 +64,7 @@ Right-click → **Show** and tick **CPU**, **Memory (RAM)** or **Network speed**
 
 ### Signing in
 
-The widget uses the login Claude Code saved on your PC (in `%USERPROFILE%\.claude`, or `CLAUDE_CONFIG_DIR` if you set it). Right-click → **Sign in on claude.ai** opens claude.ai in your browser. To show your numbers, also run `claude` once and sign in.
+The widget uses the login Claude Code saved on your PC (in `%USERPROFILE%\.claude`, or `CLAUDE_CONFIG_DIR` if you set it). No Claude Code yet? Right-click → **Set up Claude usage…** walks you through it: install Claude Code, run `claude` once and sign in. The widget picks up the login by itself.
 
 ## Troubleshooting
 

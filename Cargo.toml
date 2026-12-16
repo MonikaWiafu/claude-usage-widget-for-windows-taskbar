@@ -1,6 +1,6 @@
 [package]
 name = "claude-usage-widget"
-version = "1.4.1-win10"
+version = "1.4.2-win10"
 description = "Claude 5-hour and weekly usage, plus CPU, memory and network speed, in the Windows 10 and 11 taskbar"
 license = "MIT"
 repository = "https://github.com/AbdoSarmini/claude-usage-widget-for-windows-taskbar"
