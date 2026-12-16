@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod api;
+mod claude_setup;
 mod diag;
 mod http;
 mod render;
@@ -40,6 +41,9 @@ const T_ROLL: usize = 5; // animation frames while numbers roll
 const ROLL_SECS: f32 = 0.45;
 const T_TICK: usize = 3; // refreshes tooltip countdowns
 const T_UPDATE: usize = 4; // one-shot: next check for a new release
+const T_SETUP: usize = 6; // after "Set up Claude usage…": watches for the new login
+/// How long (in 10-second checks) to watch for a login after setup starts.
+const SETUP_CHECKS: u32 = 90;
 const T_FETCH_BASE: usize = 1000; // + account id, one-shot: that account's next fetch
 
 const ID_REFRESH: usize = 1;
@@ -114,7 +118,6 @@ const DEFAULT_ICON_SIZE: u32 = 18;
 use render::DEFAULT_FONT_SIZE;
 
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
-const SET_UP_URL: &str = "https://code.claude.com/docs/en/setup";
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: *const u16 = w!("ClaudeUsageWidget");
 const SETTINGS_KEY: *const u16 = w!("Software\\ClaudeUsageWidget");
@@ -255,6 +258,8 @@ struct State {
     tip_rects: Option<[i32; 8]>,
     /// Wakes the PC monitor's sampling thread.
     sampler: Option<mpsc::Sender<()>>,
+    /// Checks left while watching for a login after "Set up Claude usage…".
+    setup_checks: u32,
 }
 
 thread_local! {
@@ -268,6 +273,7 @@ thread_local! {
         cswap: None, cswap_running: false, update: None, update_busy: None,
         show_claude: None, show_cpu: false, show_mem: false, show_net: false, net_bits: false,
         stats: sysmon::Stats::default(), apps: Vec::new(), pc_from: None, tip_rects: None, sampler: None,
+        setup_checks: 0,
     });
 }
 
@@ -1443,19 +1449,55 @@ fn open_usage_page() {
     open_url(USAGE_URL);
 }
 
-/// Explains how the widget gets Claude usage (from Claude Code's saved
-/// login), then opens Claude Code's setup page.
+/// One click to get Claude usage showing: installs Claude Code if it's
+/// missing (Anthropic's installer), puts it on the PATH, and opens it to sign
+/// in. Then watches for the login so the numbers appear as soon as it's saved.
 unsafe fn set_up_claude() {
-    let text = "To show your Claude usage, the widget reads the login that Claude Code saves on this PC.\n\n\
-        1. Install Claude Code (click OK to open the setup page).\n\
-        2. Open a terminal, run  claude  and sign in with your Claude account.\n\n\
-        You can close Claude Code afterwards. The widget finds the login by itself within a few minutes, \
-        or right away with Refresh now.";
-    if message(text, MB_OKCANCEL | MB_ICONINFORMATION) == IDOK {
-        open_url(SET_UP_URL);
+    if with(|s| s.accounts.iter().any(|a| api::has_login(&a.dir))) {
+        message("Claude Code is already signed in on this PC. Your usage will show shortly.",
+            MB_OK | MB_ICONINFORMATION);
+        start_fetch_all();
+        return;
     }
-    // Pick up a login made in the meantime.
-    start_fetch_all();
+    let exe = claude_setup::find_claude();
+    let text = match exe {
+        Some(_) => "Claude Code is installed but not signed in.\n\n\
+            Click OK to open it, then sign in with your Claude account in the window that opens \
+            (it may open your browser). Your usage shows up here once you're signed in.",
+        None => "Claude Code isn't installed yet. The widget reads your usage through its login.\n\n\
+            Click OK to install it with Anthropic's official installer. A Command Prompt window \
+            installs it and then starts it: sign in with your Claude account there \
+            (it may open your browser). Your usage shows up here once you're signed in.",
+    };
+    if message(text, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
+        return;
+    }
+    // So typing `claude` works in new terminals too.
+    claude_setup::add_to_path();
+    match exe {
+        Some(exe) => claude_setup::open_claude(&exe),
+        None => claude_setup::install_and_open(),
+    }
+    let ctl = with(|s| {
+        s.setup_checks = SETUP_CHECKS;
+        s.ctl
+    });
+    SetTimer(ctl, T_SETUP, 10_000, None);
+}
+
+/// Every 10 seconds after setup: fetch as soon as a login file appears.
+fn check_setup() {
+    let (ctl, found, done) = with(|s| {
+        s.setup_checks = s.setup_checks.saturating_sub(1);
+        let found: Vec<u32> = s.accounts.iter().filter(|a| api::has_login(&a.dir)).map(|a| a.id).collect();
+        (s.ctl, found.clone(), !found.is_empty() || s.setup_checks == 0)
+    });
+    if done {
+        unsafe { KillTimer(ctl, T_SETUP) };
+    }
+    for id in found {
+        start_fetch(id);
+    }
 }
 
 fn open_task_manager() {
@@ -2068,6 +2110,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                     ensure_widget(); // the next frame, or the settled numbers
                 }
+                T_SETUP => check_setup(),
                 T_UPDATE => {
                     KillTimer(hwnd, T_UPDATE);
                     start_update_check(false);

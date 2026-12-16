@@ -64,7 +64,7 @@ Right-click → **Show** and tick **CPU**, **Memory (RAM)** or **Network speed**
 
 ### Signing in
 
-The widget uses the login Claude Code saved on your PC (in `%USERPROFILE%\.claude`, or `CLAUDE_CONFIG_DIR` if you set it). No Claude Code yet? Right-click → **Set up Claude usage…** walks you through it: install Claude Code, run `claude` once and sign in. The widget picks up the login by itself.
+The widget uses the login Claude Code saved on your PC (in `%USERPROFILE%\.claude`, or `CLAUDE_CONFIG_DIR` if you set it). No Claude Code yet? Right-click → **Set up Claude usage…** does it in one click: it installs Claude Code with Anthropic's official installer if it's missing, adds it to your PATH so `claude` works in new terminals, and opens it so you can sign in. Your usage shows up as soon as you're signed in.
 
 ## Troubleshooting
 
