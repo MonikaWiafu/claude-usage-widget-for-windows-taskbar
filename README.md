@@ -28,7 +28,6 @@ One small file (~500 KB). No installer, nothing else to download.
 - **PC monitor:** CPU, memory (RAM) and network upload/download speed, updated every second. Hover to see which apps use the most; click to open Task Manager.
 - Show the Claude numbers, the PC monitor, or both side by side.
 - Follows your light or dark Windows theme.
-- Multiple Claude Code accounts at once.
 - Customizable size, icon, labels and rings.
 - Updates itself with one click (only when you ask).
 
@@ -53,7 +52,7 @@ API keys and the Claude desktop app / claude.ai alone aren't supported. The PC m
 
 - **Hover** for details: reset times over the Claude numbers; the busiest apps and your network adapter over the PC monitor.
 - **Left-click** the Claude numbers to open your usage page on claude.ai, or the PC monitor to open Task Manager.
-- **Right-click** for everything else: what to show, update interval, show remaining instead of used, customize the look, add accounts, start with Windows, check for updates and exit.
+- **Right-click** for everything else: what to show, update interval, show remaining instead of used, customize the look, start with Windows, sign in on claude.ai, check for updates and exit.
 
 ### PC monitor
 
@@ -63,9 +62,9 @@ Right-click → **Show** and tick **CPU**, **Memory (RAM)** or **Network speed**
 - Network speed shows upload (↑) and download (↓) across your Wi-Fi and Ethernet adapters, in KB/s and MB/s. Tick **Network speed in bits (Mbps)** for the unit internet plans use.
 - With Claude Code signed in, the PC monitor starts switched off, so the widget looks as before. Without a login, it starts on.
 
-### Multiple accounts
+### Signing in
 
-If you run Claude Code with another config folder (e.g. `CLAUDE_CONFIG_DIR=$HOME\.claude-work`), right-click → **Accounts → Add account…** and pick that folder. Each account gets its own row.
+The widget uses the login Claude Code saved on your PC (in `%USERPROFILE%\.claude`, or `CLAUDE_CONFIG_DIR` if you set it). Right-click → **Sign in on claude.ai** opens claude.ai in your browser. To show your numbers, also run `claude` once and sign in.
 
 ## Troubleshooting
 

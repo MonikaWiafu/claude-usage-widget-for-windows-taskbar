@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -26,10 +26,7 @@ use windows_sys::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_N
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
-    BROWSEINFOW,
-};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
@@ -84,9 +81,7 @@ const DEFAULT_RING_MARGIN: u32 = 2;
 const DEV: bool = cfg!(any(debug_assertions, feature = "dev"));
 /// Fake data changes this often.
 const FAKE_DATA_SECS: u32 = 15;
-const ID_ADD_ACCOUNT: usize = 7;
-const ID_REMOVE_BASE: usize = 300; // + index into accounts
-const ID_PER_COL_BASE: usize = 400; // + accounts per column (1 to 3)
+const ID_SIGN_IN: usize = 7;
 const DEFAULT_PER_COL: u32 = 2;
 const ID_FONT_BASE: usize = 200; // + index into FONT_SIZES
 const ID_ICON_SIZE_BASE: usize = 500; // + index into ICON_SIZES
@@ -119,6 +114,7 @@ const DEFAULT_ICON_SIZE: u32 = 18;
 use render::DEFAULT_FONT_SIZE;
 
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
+const SIGN_IN_URL: &str = "https://claude.ai/login";
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: *const u16 = w!("ClaudeUsageWidget");
 const SETTINGS_KEY: *const u16 = w!("Software\\ClaudeUsageWidget");
@@ -314,7 +310,7 @@ fn main() {
             std::thread::spawn(move || update::clean_up_old(&exe));
         }
         repoint_autostart();
-        // The folder picker needs COM on this thread.
+        // Opening links (ShellExecute) wants COM on this thread.
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let hinst = GetModuleHandleW(null());
         let cursor = LoadCursorW(null_mut(), IDC_ARROW);
@@ -1145,145 +1141,16 @@ fn set_interval(secs: u32) {
     start_fetch_all();
 }
 
-fn read_string_setting(name: &str) -> Option<String> {
-    let name = wide(name);
-    let mut size = 0u32;
-    unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, name.as_ptr(), RRF_RT_REG_SZ,
-            null_mut(), null_mut(), &mut size) != ERROR_SUCCESS
-        {
-            return None;
-        }
-        let mut buf = vec![0u16; size as usize / 2 + 1];
-        size = (buf.len() * 2) as u32;
-        if RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, name.as_ptr(), RRF_RT_REG_SZ,
-            null_mut(), buf.as_mut_ptr() as *mut _, &mut size) != ERROR_SUCCESS
-        {
-            return None;
-        }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..len]))
-    }
-}
-
-fn write_string_setting(name: &str, v: &str) {
-    let v = wide(v);
-    unsafe {
-        RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_KEY, wide(name).as_ptr(), REG_SZ,
-            v.as_ptr() as *const _, (v.len() * 2) as u32);
-    }
-}
-
 // ---------- accounts ----------
 
-/// Saved account folders, separated by `|` (which paths can't contain).
-/// With nothing saved, the one account Claude Code uses by default.
+/// The one account: the login Claude Code saved on this PC.
 fn load_account_dirs() -> Vec<PathBuf> {
-    let dirs: Vec<PathBuf> = read_string_setting("Accounts")
-        .unwrap_or_default()
-        .split('|')
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    if dirs.is_empty() {
-        vec![api::default_dir()]
-    } else {
-        dirs
-    }
-}
-
-fn save_accounts() {
-    let joined = with(|s| {
-        s.accounts.iter().map(|a| a.dir.display().to_string()).collect::<Vec<_>>().join("|")
-    });
-    write_string_setting("Accounts", &joined);
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-    norm(a) == norm(b)
+    vec![api::default_dir()]
 }
 
 unsafe fn message(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let ctl = with(|s| s.ctl);
     MessageBoxW(ctl, wide(text).as_ptr(), w!("Claude Usage Widget"), flags | MB_SETFOREGROUND)
-}
-
-/// Asks for a folder with the standard Windows folder picker.
-unsafe fn pick_folder() -> Option<PathBuf> {
-    let ctl = with(|s| s.ctl);
-    let title = wide(
-        "Select the account's Claude Code folder (the one CLAUDE_CONFIG_DIR points to, \
-         e.g. .claude-work), or the user folder that contains .claude.",
-    );
-    let bi = BROWSEINFOW {
-        hwndOwner: ctl,
-        lpszTitle: title.as_ptr(),
-        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-        ..std::mem::zeroed()
-    };
-    let pidl = SHBrowseForFolderW(&bi);
-    if pidl.is_null() {
-        return None;
-    }
-    let mut buf = [0u16; 1024];
-    let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) != 0;
-    CoTaskMemFree(pidl as *const _);
-    if !ok {
-        return None;
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
-}
-
-unsafe fn add_account() {
-    let Some(picked) = pick_folder() else { return };
-    // Accept the config folder itself, or a home folder holding `.claude`.
-    let dir = if api::has_login(&picked) {
-        picked
-    } else if api::has_login(&picked.join(".claude")) {
-        picked.join(".claude")
-    } else {
-        let text = format!(
-            "No Claude Code login found in\n{}\n\nAdd it anyway? It will show up once you sign in \
-             to Claude Code with this folder.",
-            picked.display()
-        );
-        if message(&text, MB_YESNO | MB_ICONWARNING) != IDYES {
-            return;
-        }
-        picked
-    };
-    if with(|s| s.accounts.iter().any(|a| same_dir(&a.dir, &dir))) {
-        message("This account is already in the widget.", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    let id = with(|s| {
-        let id = s.next_id;
-        s.next_id += 1;
-        s.accounts.push(Account::new(id, dir));
-        id
-    });
-    save_accounts();
-    ensure_widget();
-    update_tooltip();
-    start_fetch(id);
-}
-
-unsafe fn remove_account(index: usize) {
-    let Some(label) = with(|s| s.accounts.get(index).map(|a| a.label.clone())) else { return };
-    let text = format!("Remove {label} from the widget?\n\nThis doesn't sign it out of Claude Code.");
-    if message(&text, MB_YESNO | MB_ICONQUESTION) != IDYES {
-        return;
-    }
-    let (ctl, id) = with(|s| {
-        let a = s.accounts.remove(index);
-        (s.ctl, a.id)
-    });
-    KillTimer(ctl, T_FETCH_BASE + id as usize);
-    save_accounts();
-    ensure_widget();
-    update_tooltip();
 }
 
 fn autostart_enabled() -> bool {
@@ -1762,29 +1629,7 @@ unsafe fn show_menu() {
     let vertical = with(|s| s.rendered.as_ref().is_some_and(|k| k.vertical));
     let side = if vertical { w!("Show on the top side") } else { w!("Show on the left side") };
     AppendMenuW(custom, tick(ID_ON_LEFT), ID_ON_LEFT, side);
-    // Only matters with more than one account.
-    let n_accounts = with(|s| s.accounts.len());
-    let per = CreatePopupMenu();
-    for n in 1..=render::MAX_ROWS_PER_COLUMN {
-        let text = wide(&n.to_string());
-        AppendMenuW(per, tick(ID_PER_COL_BASE + n), ID_PER_COL_BASE + n, text.as_ptr());
-    }
-    let per_flags = if n_accounts > 1 { MF_POPUP } else { MF_POPUP | MF_GRAYED };
-    AppendMenuW(custom, per_flags, per as usize, w!("Accounts per column"));
     AppendMenuW(menu, MF_POPUP, custom as usize, w!("Customize"));
-    let accounts = CreatePopupMenu();
-    AppendMenuW(accounts, MF_STRING, ID_ADD_ACCOUNT, w!("Add account…"));
-    let labels = with(|s| s.accounts.iter().map(|a| a.label.clone()).collect::<Vec<_>>());
-    if !labels.is_empty() {
-        AppendMenuW(accounts, MF_SEPARATOR, 0, null());
-    }
-    // Keep at least one account.
-    let removable = if labels.len() > 1 { MF_STRING } else { MF_STRING | MF_GRAYED };
-    for (i, label) in labels.iter().enumerate() {
-        let text = wide(&format!("Remove {}", label.replace('&', "&&")));
-        AppendMenuW(accounts, removable, ID_REMOVE_BASE + i, text.as_ptr());
-    }
-    AppendMenuW(menu, MF_POPUP, accounts as usize, w!("Accounts"));
     AppendMenuW(menu, tick(ID_AUTOSTART), ID_AUTOSTART, w!("Start with Windows"));
     if DEV {
         AppendMenuW(menu, tick(ID_FAKE_DATA), ID_FAKE_DATA, w!("Use fake data (dev only)"));
@@ -1793,6 +1638,7 @@ unsafe fn show_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, ID_REFRESH, w!("Refresh now"));
     AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open usage page"));
+    AppendMenuW(menu, MF_STRING, ID_SIGN_IN, w!("Sign in on claude.ai"));
     // Only when claude-swap was installed at launch.
     let (cswap, running) = with(|s| (s.cswap.clone(), s.cswap_running));
     if cswap.is_some() {
@@ -1832,11 +1678,8 @@ unsafe fn show_menu() {
     }
     match cmd as usize {
         ID_REFRESH => start_fetch_all(),
-        ID_ADD_ACCOUNT => add_account(),
-        id if (ID_REMOVE_BASE..ID_REMOVE_BASE + labels.len()).contains(&id) => {
-            remove_account(id - ID_REMOVE_BASE);
-        }
         ID_OPEN => open_usage_page(),
+        ID_SIGN_IN => open_url(SIGN_IN_URL),
         ID_CSWAP => {
             if let Some(exe) = cswap {
                 run_cswap_switch(exe);
@@ -1888,9 +1731,6 @@ fn setting_checked(id: usize) -> Option<bool> {
             ID_HIDE_ICON => s.hide_icon,
             ID_CLAUDE_ICON => !s.hide_icon && !s.pixel_icon,
             ID_PIXEL_ICON => !s.hide_icon && s.pixel_icon,
-            id if (ID_PER_COL_BASE + 1..=ID_PER_COL_BASE + render::MAX_ROWS_PER_COLUMN).contains(&id) => {
-                s.rows_per_col as usize == id - ID_PER_COL_BASE
-            }
             id if (ID_RING_MARGIN_BASE..ID_RING_MARGIN_BASE + RING_MARGINS.len()).contains(&id) => {
                 s.ring_margin == RING_MARGINS[id - ID_RING_MARGIN_BASE]
             }
@@ -2074,13 +1914,6 @@ fn apply_setting(id: usize) -> bool {
             }
             ensure_widget();
         }
-        id if (ID_PER_COL_BASE + 1..=ID_PER_COL_BASE + render::MAX_ROWS_PER_COLUMN).contains(&id) => {
-            let n = (id - ID_PER_COL_BASE) as u32;
-            with(|s| s.rows_per_col = n);
-            write_setting("AccountsPerColumn", n);
-            ensure_widget();
-            update_tooltip();
-        }
         id if (ID_RING_MARGIN_BASE..ID_RING_MARGIN_BASE + RING_MARGINS.len()).contains(&id) => {
             let px = RING_MARGINS[id - ID_RING_MARGIN_BASE];
             with(|s| s.ring_margin = px);
@@ -2130,7 +1963,6 @@ fn item_usable(id: usize) -> Option<bool> {
             ID_SHOW_LEFT | ID_ROLL | ID_REFRESH | ID_OPEN => claude,
             ID_HIDE_FIVE | ID_HIDE_WEEK | ID_HIDE_FABLE | ID_HIDE_ICON | ID_CLAUDE_ICON | ID_PIXEL_ICON => claude,
             _ if within(ID_INTERVAL_BASE, INTERVALS.len()) || within(ID_ICON_SIZE_BASE, ICON_SIZES.len()) => claude,
-            _ if within(ID_PER_COL_BASE + 1, render::MAX_ROWS_PER_COLUMN) => claude && s.accounts.len() > 1,
             _ => return None,
         })
     })

@@ -39,6 +39,7 @@ jobs:
           - "Left side" places the widget just after Start, Search and Task View.
           - Updates come from this fork's releases.
           - New in 1.4.0: a PC monitor with CPU, memory and network speed, next to the Claude numbers or on its own (right-click, then Show).
+          - New in 1.4.1: the Accounts menu is gone; "Sign in on claude.ai" opens claude.ai in your browser.
 
           The exe isn't code-signed, so SmartScreen or Defender may warn on first run.
 
